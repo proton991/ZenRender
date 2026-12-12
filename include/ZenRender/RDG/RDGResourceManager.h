@@ -240,6 +240,9 @@ public:
 
     bool IsValid(RDGResource resource);
 
+    // Only the last explicit version can identify persistent contents after this build.
+    bool IsFinalVersion(RDGResource resource);
+
     bool IsValid(RDGTexture texture, const RDGTextureViewDesc& view);
 
     // allocate physical RHIResource for transient RDGResources
@@ -366,6 +369,11 @@ private:
         int32_t  previous{-1};
         int32_t  next{-1};
         uint32_t number{0};
+
+        bool IsFinal() const
+        {
+            return next < 0;
+        }
     };
     HeapVector<ResourceVersion> m_versions;
 

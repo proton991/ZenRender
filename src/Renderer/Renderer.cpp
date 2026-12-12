@@ -73,12 +73,12 @@ struct HistoryUpdates
 
 struct RenderBuild::Access
 {
-    RenderGraph&       graph;
-    const FeaturePlan& step;
-    HeapVector<Slot>&  slots;
-    HistoryUpdates&    updates;
-    RDGResult&         result;
-    bool               tracking{false};
+    RenderGraph&             graph;
+    const FeaturePlan&       step;
+    HeapVector<Slot>&        slots;
+    HistoryUpdates&          updates;
+    HeapVector<RDGResource>& historyWrites;
+    RDGResult&               result;
 
     bool Write(NameID name, const Slot& value)
     {
@@ -171,9 +171,12 @@ bool RenderBuild::Output(NameID name, RDGBuffer value)
 
 bool RenderBuild::TrackHistory(RDGResource written)
 {
-    const bool valid   = m_access.result && Graph().GetResult() && IsWrittenTarget(Graph(), written);
-    m_access.tracking |= valid;
-    if (!valid && Graph().GetResult())
+    const bool valid = m_access.result && Graph().GetResult() && IsWrittenTarget(Graph(), written);
+    if (valid)
+    {
+        m_access.historyWrites.push_back(written);
+    }
+    else if (Graph().GetResult())
     {
         m_access.result.CheckFormat(false, RDGErrorCode::eVersion, "Feature '{}' history needs a versioned imported write",
                                     Instance().CStr());
@@ -190,6 +193,7 @@ struct Renderer::State
     HeapVector<LiveView>       views;
     HeapVector<HistoryUpdates> pending;
     HeapVector<Slot>           slots;
+    HeapVector<RDGResource>    historyWrites;
     RenderGraph                graph;
     RDGResult                  result;
     uint64_t                   frame{0};
@@ -301,10 +305,11 @@ struct Renderer::State
             }
             if (result)
             {
-                RenderBuild::Access access{graph, step, slots, updates, result};
+                RenderBuild::Access access{graph, step, slots, updates, historyWrites, result};
                 RenderBuild         build(access);
-                const bool          built = feature.Build(build);
-                if (access.tracking)
+                const size_t        firstWrite = historyWrites.size();
+                const bool          built      = feature.Build(build);
+                if (historyWrites.size() != firstWrite)
                 {
                     updates.features.push_back(&feature);
                 }
@@ -337,6 +342,34 @@ struct Renderer::State
         return bool(result);
     }
 
+    // A later builder may advance the same allocation. Check only after all branches have run,
+    // before any result or history update can be handed off to the executor.
+    bool ValidatePersistentWrites()
+    {
+        RDGResourceManager& resources = *graph.GetResourceManager();
+        for (RDGResource written : historyWrites)
+        {
+            if (!result.Check(resources.IsFinalVersion(written), RDGErrorCode::eVersion,
+                              "A history write must select the final imported version"))
+            {
+                break;
+            }
+        }
+        if (result)
+        {
+            for (size_t index : plan.results)
+            {
+                const RDGResource written = Resource(slots[index]);
+                if (!result.Check(IsWrittenTarget(graph, written) && resources.IsFinalVersion(written), RDGErrorCode::eVersion,
+                                  "A required result must select the final imported write"))
+                {
+                    break;
+                }
+            }
+        }
+        return bool(result);
+    }
+
     bool Build(std::span<const RenderInput> inputs, HistoryUpdates& updates)
     {
         LiveView* view = FindView(updates.view);
@@ -351,22 +384,12 @@ struct Renderer::State
                     break;
                 }
             }
-            if (result)
-            {
-                for (size_t index : plan.results)
-                {
-                    if (!result.Check(IsWrittenTarget(graph, Resource(slots[index])), RDGErrorCode::eVersion,
-                                      "A required result needs a versioned imported write"))
-                    {
-                        break;
-                    }
-                }
-            }
-            if (result)
+            if (result && ValidatePersistentWrites())
             {
                 graph.End();
             }
         }
+        historyWrites.clear();
         if (!graph.GetResult())
         {
             result.Fail(graph.GetResult().code, graph.GetResult().message);

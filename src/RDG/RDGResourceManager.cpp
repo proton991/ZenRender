@@ -52,6 +52,11 @@ bool RDGResourceManager::IsValid(RDGResource resource)
     return Resolve(resource) != nullptr;
 }
 
+bool RDGResourceManager::IsFinalVersion(RDGResource resource)
+{
+    return resource.IsVersioned() && Resolve(resource) != nullptr && m_versions[resource.m_version].IsFinal();
+}
+
 bool RDGResourceManager::IsValid(RDGTexture texture, const RDGTextureViewDesc& view)
 {
     return ResolveView(texture, view) != nullptr;
@@ -193,7 +198,7 @@ RDGResource RDGResourceManager::CreateResourceVersion(RDGResource previous)
         {
             result = {};
         }
-        else if (m_versions[previous.m_version].next >= 0)
+        else if (!m_versions[previous.m_version].IsFinal())
         {
             Reject("Resource version already has a successor; pass the latest version to CreateVersion",
                    RDGErrorCode::eVersion);
@@ -613,7 +618,7 @@ bool RDGResourceManager::DeclareExtractions()
 
         for (Extraction const& extraction : m_extractions)
         {
-            if (extraction.value.IsVersioned() && m_versions[extraction.value.m_version].next >= 0)
+            if (extraction.value.IsVersioned() && !m_versions[extraction.value.m_version].IsFinal())
             {
                 valid = m_owner->Fail(RDGErrorCode::eExport,
                                       "Extraction must select the final resource version; earlier values share its allocation");
