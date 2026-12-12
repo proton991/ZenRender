@@ -1,4 +1,5 @@
 #include "ZenRender/RDG/RDGContext.h"
+#include "ZenRender/RDG/RDGDebugSnapshot.h"
 #include "ZenRHI/TestSupport/FakeRHI.h"
 #include <gtest/gtest.h>
 
@@ -93,8 +94,13 @@ TEST(RDGContext, ImportedCopyKeepsAnOtherwiseDeadWriterAndReusesTheWarmPipeline)
     const RDGBuffer imported = graph.GetResourceManager()->ImportBuffer(output.Get(), RDGImportContents::eUndefined);
     graph.AddTransferPass("CopyResult").CopyBuffer(written, imported, {0, 0, kBytes});
     ASSERT_TRUE(graph.End());
-    const RDGSubmission live = device.context.Submit(graph);
+    RDGDebugSnapshot    snapshot;
+    const RDGSubmission live = device.context.Submit(graph, nullptr, {.capture = &snapshot});
     ASSERT_TRUE(device.context.WaitForCompletion(live)) << graph.GetResult().message;
+    ASSERT_EQ(snapshot.passes.size(), 2u);
+    EXPECT_EQ(snapshot.passes[0].retention, RDGRetention::eDependency);
+    EXPECT_EQ(snapshot.passes[0].retainedBy, snapshot.passes[1].id);
+    EXPECT_EQ(snapshot.passes[1].retention, RDGRetention::eImportedWrite);
     EXPECT_EQ(device.backend->pipelineCount, 1u);
     EXPECT_EQ(device.backend->graphics.dispatchCount, 1u);
     ASSERT_EQ(device.backend->graphics.bufferCopyDestinations.size(), 1u);
