@@ -59,6 +59,17 @@ RDGBuffer AddWriter(RenderGraph& graph, RHIShader* shader)
     return written;
 }
 
+TEST(RDGPassCmdEncoder, NullCommandListReportsLifecycleErrorWithoutRecording)
+{
+    RDGPassCmdEncoder encoder(nullptr, nullptr);
+    EXPECT_EQ(encoder.GetResult().code, RDGErrorCode::eLifecycle);
+    encoder.Draw(3, 1);
+    encoder.Dispatch(1, 1, 1);
+    encoder.CopyBuffer(nullptr, nullptr, {0, 0, 4});
+    encoder.SetPushConstants(uint32_t(1));
+    EXPECT_EQ(encoder.GetResult().code, RDGErrorCode::eLifecycle);
+}
+
 TEST(RDGContext, ImportedCopyKeepsAnOtherwiseDeadWriterAndReusesTheWarmPipeline)
 {
     GraphDevice               device;

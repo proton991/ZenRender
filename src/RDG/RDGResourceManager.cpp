@@ -1705,7 +1705,7 @@ void RDGResourceManager::CreatePhysicalResource(Allocation* pResource, RDGContex
                 if (pResource->bufferSize > std::numeric_limits<uint32_t>::max())
                 {
                     ZEN_LOG_ERROR("RDG buffer '{}' exceeds the maximum supported size: {}", pResource->name.CStr(),
-                         pResource->bufferSize);
+                                  pResource->bufferSize);
                 }
                 else
                 {
@@ -1819,8 +1819,8 @@ bool RDGResourceManager::ValidateRDGTextureDesc(const RDGTextureDesc& desc)
         || desc.texFormat.mipmaps == 0)
     {
         ZEN_LOG_ERROR("RDG texture '{}' has invalid extent/layer/mips: {}x{}x{} layers={} mips={}", desc.name.CStr(),
-             desc.texFormat.width, desc.texFormat.height, desc.texFormat.depth, desc.texFormat.arrayLayers,
-             desc.texFormat.mipmaps);
+                      desc.texFormat.width, desc.texFormat.height, desc.texFormat.depth, desc.texFormat.arrayLayers,
+                      desc.texFormat.mipmaps);
 
         valid = false;
     }

@@ -146,6 +146,14 @@ private:
 
 struct RDGNodeMetrics
 {
+    // Recorded commands. Effective indirect work is unknown without GPU readback.
+    uint32_t                   drawCommands{0};
+    uint32_t                   dispatchCommands{0};
+    uint32_t                   traceCommands{0};
+    uint32_t                   indirectCommands{0};
+    NameID                     instanceLabel;
+    RDGRetention               retention{RDGRetention::eCulled};
+    int32_t                    retainedBy{-1};
     int32_t                    id{-1};
     uint32_t                   order{0};
     NameID                     name;
@@ -237,6 +245,8 @@ struct RDGMetricsSnapshot
     uint32_t dependencyHazards{0};
     uint32_t reorderedNodes{0};
     uint32_t nodeCount{0};
+    uint32_t finalStateNodes{0};
+    uint32_t extractionNodes{0};
     std::array<uint32_t, ToUnderlying(RDGNodeType::eMax)> passCounts{};
     RDGNodeMetrics                                        totals;
     double                compileCPUUs{0};      // All preparation/refresh work for this execution, excluding uploads.

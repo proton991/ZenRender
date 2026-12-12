@@ -1,5 +1,5 @@
 #include "ZenFoundation/Utils/Errors.h"
-#include "ZenRender/RDG/RenderSubmissionHistory.h"
+#include "ZenRender/RDG/detail/RenderSubmissionHistory.h"
 #include <algorithm>
 
 namespace zen::rc

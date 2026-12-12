@@ -6,7 +6,8 @@ namespace zen::rc
 enum class RDGDebugExecutionMode
 {
     Graphics,
-    Grouped
+    Grouped,
+    Transfer
 };
 
 struct RDGDebugPass
@@ -22,6 +23,10 @@ struct RDGDebugPass
     uint32_t                     group{UINT32_MAX};
     HeapVector<RDGAccess>        accesses;
     HeapVector<RDGVersionAccess> versions;
+    HeapVector<RDGContentAccess> contents;
+    std::string                  instanceLabel;
+    RDGRetention                 retention{RDGRetention::eCulled};
+    int32_t                      retainedBy{-1};
 };
 
 struct RDGDebugResource
@@ -48,7 +53,8 @@ struct RDGDebugSnapshot
     std::string                    graph;
     uint64_t                       generation{0};
     uint64_t                       frame{0};
-    bool                           accepted{false};
+    bool                           accepted{false}; // Recording and CPU handoff succeeded.
+    bool                           queued{false};   // Native acceptance was pending at capture. See the submission ticket.
     RDGDebugExecutionMode          mode{RDGDebugExecutionMode::Graphics};
     RDGCompileStats                stats;
     HeapVector<std::string>        warnings;

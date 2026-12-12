@@ -4,7 +4,7 @@
 #include "ZenRender/RDG/RDGContext.h"
 #include "ZenRHI/RHICommandList.h"
 #include "ZenRender/RDG/RDGDefs.h"
-#include "ZenRender/RDG/RDGPassCompiler.h"
+#include "ZenRender/RDG/detail/RDGPassCompiler.h"
 #include "ZenFoundation/Templates/SmallVector.h"
 #include "ZenFoundation/Utils/Errors.h"
 
@@ -1204,7 +1204,9 @@ bool RDGExecutor::ExecuteTransaction(ExecutionPlan&                             
             RDGDebugSnapshot debugCandidate;
             if (graph->m_debugCapture != nullptr)
             {
-                const RDGDebugExecutionMode mode = grouped ? RDGDebugExecutionMode::Grouped : RDGDebugExecutionMode::Graphics;
+                const RDGDebugExecutionMode mode = grouped       ? RDGDebugExecutionMode::Grouped
+                                                 : plan.transfer ? RDGDebugExecutionMode::Transfer
+                                                                 : RDGDebugExecutionMode::Graphics;
                 debugCandidate =
                     RDGDebugSnapshot::Capture(*graph, plan.schedule, grouped ? scheduledNodes : graph->m_compiledNodes, mode,
                                               m_context->GetFrameNumber());
@@ -1264,6 +1266,7 @@ bool RDGExecutor::ExecuteTransaction(ExecutionPlan&                             
                 if (graph->m_debugCapture != nullptr)
                 {
                     debugCandidate.accepted = true;
+                    debugCandidate.queued   = deferPublication;
                     *graph->m_debugCapture  = std::move(debugCandidate);
                 }
 
@@ -1391,7 +1394,7 @@ bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
     {
         graph->m_context = m_context;
 
-        valid                  = graph->SortNodesByVersion() && graph->AppendRequiredFinalStates();
+        valid            = graph->SortNodesByVersion() && graph->AppendRequiredFinalStates();
 
         if (valid)
         {
@@ -2398,31 +2401,12 @@ struct RenderGraph::PassBindingValidator
 
                 for (uint32_t i = 0; compatible && i < binding.resources.count; ++i)
                 {
-                    const RDGBoundResource& element                = desc.resourceStorage[binding.resources.offset + i];
+                    const RDGBoundResource& element = desc.resourceStorage[binding.resources.offset + i];
 
-                    const RDGResourceManager::Allocation* resource = nullptr;
-
-                    if (element.resource)
-                    {
-                        resource   = buffer ? graph.m_resourceManager.Resolve(element.resource)
-                                            : graph.m_resourceManager.ResolveView(element.resource, element.view);
-
-                        compatible = resource != nullptr;
-                    }
-                    else
-                    {
-                        const HashMap<NameID, RDGTransientOutput>::iterator found =
-                            graph.m_transientRTMap.find(binding.producerOutputTag);
-
-                        compatible =
-                            Check(binding.resources.count == 1 && found != graph.m_transientRTMap.end(), RDGErrorCode::eBinding,
-                                  "No preceding producer for '{}'", binding.producerOutputTag.CStr());
-
-                        if (compatible)
-                        {
-                            resource = found->second.pResource;
-                        }
-                    }
+                    const RDGResourceManager::Allocation* resource =
+                        buffer ? graph.m_resourceManager.Resolve(element.resource)
+                               : graph.m_resourceManager.ResolveView(element.resource, element.view);
+                    compatible = resource != nullptr;
 
                     compatible = compatible
                               && Check(resource->type == (buffer ? RDGResourceType::eBuffer : RDGResourceType::eTexture)
@@ -2464,6 +2448,31 @@ struct RenderGraph::PassBindingValidator
         return allValid;
     }
 };
+
+// Resolve legacy names once at declaration. Compilation, replay and scheduling
+// consume the same build-scoped handles as callers that bind resources directly.
+bool RenderGraph::ResolveProducerOutputs(RDGPassDescBase& desc)
+{
+    bool valid = true;
+    for (RDGResourceBinding& binding : desc.resourceBindings)
+    {
+        if (binding.producerOutputTag != NameID{})
+        {
+            const auto found = m_transientRTMap.find(binding.producerOutputTag);
+            valid            = CheckPass(binding.resources.count == 1 && binding.resources.offset < desc.resourceStorage.size()
+                                             && found != m_transientRTMap.end(),
+                                         RDGErrorCode::eBinding, desc.passTag, "No preceding producer for '{}'",
+                                         binding.producerOutputTag.CStr());
+            if (!valid)
+            {
+                break;
+            }
+            desc.resourceStorage[binding.resources.offset].resource = m_resourceManager.MakeResource(found->second.pResource);
+            binding.producerOutputTag                               = {};
+        }
+    }
+    return valid;
+}
 
 RHIShader* RenderGraph::ValidatePassDescription(const RDGPassDescBase& desc, RHIPipelineType type)
 {
@@ -2815,7 +2824,7 @@ RDGShaderPassCmdRecorder RenderGraph::AddGraphicsPass(RDGGraphicsPassDesc desc)
                               && (Check(m_executionState == RDGExecutionState::eBuilding, RDGErrorCode::eLifecycle,
                                         "AddGraphicsPass requires Begin"));
 
-    if (valid)
+    if (valid && ResolveProducerOutputs(desc))
     {
         RHIShader* shader = ValidatePassDescription(desc, RHIPipelineType::eGraphics);
 
@@ -2831,15 +2840,16 @@ RDGShaderPassCmdRecorder RenderGraph::AddGraphicsPass(RDGGraphicsPassDesc desc)
 
             m_resourceManager.Retain(shader);
 
-            RDGPassNode* node = AllocNode<RDGPassNode>(sizeof(RDGPassNode));
+            RDGPassNode* node   = AllocNode<RDGPassNode>(sizeof(RDGPassNode));
 
-            node->neverCull   = !desc.allowCulling;
+            node->instanceLabel = desc.instanceLabel;
+            node->neverCull     = !desc.allowCulling;
 
-            node->type        = RDGNodeType::eGraphicsPass;
+            node->type          = RDGNodeType::eGraphicsPass;
 
-            node->tag         = desc.passTag;
+            node->tag           = desc.passTag;
 
-            node->passDescIdx = static_cast<int32_t>(m_pendingGfxPassDescs.size());
+            node->passDescIdx   = static_cast<int32_t>(m_pendingGfxPassDescs.size());
 
             node->selfStages.SetFlags(RHIPipelineStageFlagBits::eVertexShader, RHIPipelineStageFlagBits::eFragmentShader);
 
@@ -3043,8 +3053,8 @@ RDGShaderPassCmdRecorder RenderGraph::AddDispatchPass(RDGDispatchPassDesc desc)
 
     if (m_result
         && Check(m_executionState == RDGExecutionState::eBuilding, RDGErrorCode::eLifecycle, "Add dispatch pass requires Begin")
-        && Check(IsValidQueuePreference(desc.GetQueuePreference()), RDGErrorCode::eBinding,
-                 "Invalid dispatch queue preference"))
+        && Check(IsValidQueuePreference(desc.GetQueuePreference()), RDGErrorCode::eBinding, "Invalid dispatch queue preference")
+        && ResolveProducerOutputs(desc))
     {
         const bool rayTracing = desc.GetPipelineType() == RHIPipelineType::eRayTracing;
         RHIShader* pShader    = ValidatePassDescription(desc, desc.GetPipelineType());
@@ -3057,6 +3067,7 @@ RDGShaderPassCmdRecorder RenderGraph::AddDispatchPass(RDGDispatchPassDesc desc)
 
             RDGPassNode* pNode     = AllocNode<RDGPassNode>(sizeof(RDGPassNode));
 
+            pNode->instanceLabel   = desc.instanceLabel;
             pNode->neverCull       = !desc.allowCulling;
 
             pNode->type            = rayTracing ? RDGNodeType::eRayTracingPass : RDGNodeType::eComputePass;
@@ -3825,20 +3836,6 @@ bool RenderGraph::DeclarePassBindingAccess(RDGPassNode* node, RHIShader* shader,
                     for (uint32_t i = 0; i < binding.resources.count; ++i)
                     {
                         RDGBoundResource& element = desc->resourceStorage[binding.resources.offset + i];
-
-                        if (!element.resource)
-                        {
-                            const std::unordered_map<NameID, RenderGraph::RDGTransientOutput>::iterator found =
-                                m_transientRTMap.find(binding.producerOutputTag);
-
-                            valid = Check(found != m_transientRTMap.end(), RDGErrorCode::eBinding,
-                                          "Logical input has no preceding producer");
-
-                            if (valid)
-                            {
-                                element.resource = m_resourceManager.MakeResource(found->second.pResource);
-                            }
-                        }
 
                         if (valid)
                         {
@@ -4762,13 +4759,29 @@ void RenderGraph::DetermineLiveness()
     {
         RDGPassNode* node = static_cast<RDGPassNode*>(base);
 
-        node->live        = !m_cullPasses || node->neverCull || node->requireDefinedContents;
-
-        for (RDGVersionAccess const& access : node->versionAccesses)
+        node->retainedBy  = -1;
+        node->retention   = m_cullPasses ? RDGRetention::eCulled : RDGRetention::eCullingDisabled;
+        if (node->requireDefinedContents)
         {
-            node->live |= access.writes && m_resourceManager.FindResourceByIdx(access.resourceId)->imported;
+            node->retention = RDGRetention::eExtraction;
         }
-
+        else if (node->neverCull)
+        {
+            node->retention = node->type == RDGNodeType::eTransferPass ? RDGRetention::eSideEffect : RDGRetention::eCallback;
+            if (node->accessCount == 1 && m_accesses[node->accessOffset].finalStateOnly)
+            {
+                node->retention = RDGRetention::eFinalState;
+            }
+        }
+        for (const RDGVersionAccess& access : node->versionAccesses)
+        {
+            if (access.writes && m_resourceManager.FindResourceByIdx(access.resourceId)->imported)
+            {
+                node->retention = RDGRetention::eImportedWrite;
+                break;
+            }
+        }
+        node->live = node->retention != RDGRetention::eCulled;
         if (node->live)
         {
             work.push_back(node->id);
@@ -4787,8 +4800,9 @@ void RenderGraph::DetermineLiveness()
 
             if (!node->live)
             {
-                node->live = true;
-
+                node->live       = true;
+                node->retention  = RDGRetention::eDependency;
+                node->retainedBy = id;
                 work.push_back(previous);
             }
         }

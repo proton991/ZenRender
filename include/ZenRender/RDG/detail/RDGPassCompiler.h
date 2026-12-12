@@ -1,5 +1,5 @@
 #pragma once
-#include "RDGPass.h"
+#include "ZenRender/RDG/RDGPass.h"
 #include "ZenRHI/RHIShaderParameters.h"
 
 namespace zen::rc
@@ -107,7 +107,7 @@ private:
 
     bool BuildShaderParameters(RHIShader* shader, const RDGPassDescBase* pDesc, RHIBatchedShaderParameters& parameters);
 
-    RDGContext* m_context{nullptr};
-    RenderGraph*  m_pRDG{nullptr};
+    RDGContext*  m_context{nullptr};
+    RenderGraph* m_pRDG{nullptr};
 };
 } // namespace zen::rc

@@ -5,7 +5,7 @@
 #include "ZenRHI/RHIShaderParameters.h"
 #include "ZenRender/RDG/RDGResourceManager.h"
 #include "ZenRender/RDG/RenderGraph.h"
-#include "ZenRender/RDG/RDGPassCompiler.h"
+#include "ZenRender/RDG/detail/RDGPassCompiler.h"
 
 #include "ZenRender/RDG/RDGContext.h"
 #include "ZenRender/RDG/RDGCopyValidation.h"
@@ -216,8 +216,8 @@ RDGGraphicsPass* RDGPassCompiler::CompileGraphicsPass(const RDGGraphicsPassDesc&
                     RHIPipeline* pipeline              = nullptr;
                     {
                         ScopedMetricsTimer pipelineTimer(timings.enabled, timings.pipelineCPUUs);
-                        pipeline = m_context->m_pipelines->GetOrCreateGfxPipeline(states, program, pGfxPass->pRenderingLayout, {},
-                                                                           timings.enabled);
+                        pipeline = m_context->m_pipelines->GetOrCreateGfxPipeline(states, program, pGfxPass->pRenderingLayout,
+                                                                                  {}, timings.enabled);
                     }
                     valid = CheckFormat(pipeline != nullptr, RDGErrorCode::eAllocation,
                                         "Failed to create graphics pipeline variant for '{}'", desc.passTag.CStr());
@@ -743,6 +743,10 @@ void RDGPassCmdEncoder::Draw(uint32_t vertexCount, uint32_t instanceCount, uint3
     if (((RequirePass(RDGCompiledPassType::eGraphics, "Draw")))
         && ((Check(m_pCmdList != nullptr, RDGErrorCode::eLifecycle, "Command encoder requires a command list"))))
     {
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->drawCommands;
+        }
         m_pCmdList->Draw(vertexCount, instanceCount, firstVertex, firstInstance);
     }
 }
@@ -778,6 +782,10 @@ void RDGPassCmdEncoder::DrawIndexed(uint32_t indexCount,
 
         params.firstInstance     = firstInstance;
 
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->drawCommands;
+        }
         m_pCmdList->DrawIndexed(params);
     }
 }
@@ -811,6 +819,11 @@ void RDGPassCmdEncoder::DrawIndexedIndirect(RHIBuffer* indirectBuffer, uint32_t 
 
         params.stride            = stride;
 
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->drawCommands;
+            ++m_pMetrics->indirectCommands;
+        }
         m_pCmdList->DrawIndexedIndirect(params);
     }
 }
@@ -825,6 +838,10 @@ void RDGPassCmdEncoder::Dispatch(uint32_t groupCountX, int32_t groupCountY, int3
             m_gpu->IsDispatchWithinLimits(groupCountX, static_cast<uint32_t>(groupCountY), static_cast<uint32_t>(groupCountZ)),
             RDGErrorCode::eRange, "Dispatch group count exceeds device axis limits"))
     {
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->dispatchCommands;
+        }
         m_pCmdList->Dispatch(groupCountX, groupCountY, groupCountZ);
     }
 }
@@ -834,6 +851,11 @@ void RDGPassCmdEncoder::DispatchIndirect(RHIBuffer* indirectBuffer, uint32_t off
     if (ValidateDispatch(RDGCompiledPassType::eCompute) && RequireIndirect(indirectBuffer, offset, 12, "DispatchIndirect")
         && Check(m_pCmdList != nullptr, RDGErrorCode::eLifecycle, "Command encoder requires a command list"))
     {
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->dispatchCommands;
+            ++m_pMetrics->indirectCommands;
+        }
         m_pCmdList->DispatchIndirect(indirectBuffer, offset);
     }
 }
@@ -846,6 +868,10 @@ void RDGPassCmdEncoder::TraceRays(uint32_t width, uint32_t height, uint32_t dept
         && Check(m_gpu->IsTraceRaysWithinLimits(width, height, depth), RDGErrorCode::eRange,
                  "Ray-tracing launch exceeds device limits or pipelines are unsupported"))
     {
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->traceCommands;
+        }
         m_pCmdList->TraceRays(width, height, depth);
     }
 }
@@ -873,6 +899,11 @@ void RDGPassCmdEncoder::TraceRaysIndirect(RHIBuffer* buffer, uint32_t offset)
                      && buffer->GetDeviceAddress() != 0,
                  RDGErrorCode::eBinding, "Indirect ray-tracing buffer requires indirect usage and a device address"))
     {
+        if (m_pMetrics)
+        {
+            ++m_pMetrics->traceCommands;
+            ++m_pMetrics->indirectCommands;
+        }
         m_pCmdList->TraceRaysIndirect(buffer, offset);
     }
 }
@@ -1094,6 +1125,15 @@ void RDGShaderPassCmdRecorder::RecordPassCommands(std::function<void(RDGPassCmdE
             m_pNode->cmdLambdaIdx = m_pRDG->AddPassCmdLambda(std::move(lambda));
         }
     }
+}
+
+RDGTransferPassCmdRecorder& RDGTransferPassCmdRecorder::SetInstanceLabel(NameID label)
+{
+    if (m_pRDG->CheckRecorder(m_pNode, m_generation))
+    {
+        m_pNode->instanceLabel = label;
+    }
+    return *this;
 }
 
 RDGTransferPassCmdRecorder& RDGTransferPassCmdRecorder::NeverCull()

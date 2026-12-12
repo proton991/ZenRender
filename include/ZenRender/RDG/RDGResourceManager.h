@@ -114,8 +114,8 @@ struct RDGExtractionState : RefCounted
 {
     ~RDGExtractionState() override;
 
-    RHIResource*  resource{nullptr};
-    RDGContext* device{nullptr};
+    RHIResource* resource{nullptr};
+    RDGContext*  device{nullptr};
 };
 
 struct RDGDeferredExtraction

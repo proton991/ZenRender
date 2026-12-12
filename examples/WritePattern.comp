@@ -8,6 +8,6 @@ layout(set = 1, binding = 0, std430) writeonly buffer Pattern
 
 void main()
 {
-    uint index = gl_GlobalInvocationID.x;
+    uint index    = gl_GlobalInvocationID.x;
     values[index] = 17u * index + 3u;
 }

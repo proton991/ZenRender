@@ -1251,31 +1251,37 @@ void RDGMetrics::BeginNode(RenderGraph& graph, const RDGCompiledNode& compiled)
 
     if (m_capture)
     {
-        const RDGNodeBase* node        = graph.GetNodeBaseById(compiled.nodeId);
+        const RDGNodeBase* node         = graph.GetNodeBaseById(compiled.nodeId);
 
-        const uint32_t order           = m_node.order;
+        const uint32_t order            = m_node.order;
 
-        m_node                         = {};
+        m_node                          = {};
 
-        m_node.id                      = compiled.nodeId;
+        m_node.id                       = compiled.nodeId;
 
-        m_node.order                   = order;
+        m_node.order                    = order;
 
-        m_node.type                    = node->type;
+        m_node.type                     = node->type;
+        const RDGPassNode& pass         = *static_cast<const RDGPassNode*>(node);
+        m_node.retention                = pass.retention;
+        m_node.retainedBy               = pass.retainedBy;
+        m_snapshot.finalStateNodes     += pass.retention == RDGRetention::eFinalState;
+        m_snapshot.extractionNodes     += pass.retention == RDGRetention::eExtraction;
 
-        m_node.queuePreference         = compiled.queuePreference;
+        m_node.queuePreference          = compiled.queuePreference;
 
-        m_node.asyncComputeEligibility = compiled.asyncComputeEligibility;
+        m_node.asyncComputeEligibility  = compiled.asyncComputeEligibility;
 
-        m_node.plannedQueue            = compiled.plannedQueue;
+        m_node.plannedQueue             = compiled.plannedQueue;
 
-        m_node.submissionGroup         = compiled.submissionGroup;
+        m_node.submissionGroup          = compiled.submissionGroup;
 
         // Only copy labels that will be retained in the bounded report.
         if ((node->type != RDGNodeType::eTransferPass || m_options.includeTransferNodes)
             && m_snapshot.nodes.size() < m_options.maxNodeDetails)
         {
-            m_node.name = node->tag;
+            m_node.name          = node->tag;
+            m_node.instanceLabel = pass.instanceLabel;
 
             if (m_options.gpuTimings)
             {
@@ -1544,6 +1550,10 @@ void RDGMetrics::EndNode()
 
         RDGNodeMetrics& total             = m_snapshot.totals;
 
+        total.drawCommands               += m_node.drawCommands;
+        total.dispatchCommands           += m_node.dispatchCommands;
+        total.traceCommands              += m_node.traceCommands;
+        total.indirectCommands           += m_node.indirectCommands;
         total.reads                      += m_node.reads;
 
         total.writes                     += m_node.writes;
@@ -1633,6 +1643,10 @@ std::string RDGMetrics::Format(const RDGMetricsSnapshot& sample)
         sample.executeCPUUs, sample.precompiled, sample.validated, sample.preparationPasses,
         sample.passCounts[ToUnderlying(RDGNodeType::eRayTracingPass)]);
 
+    text += fmt::format(" commands(draw={},dispatch={},trace={},indirect={},effective_indirect={}) "
+                        "synthetic(final_state={},extraction={})",
+                        t.drawCommands, t.dispatchCommands, t.traceCommands, t.indirectCommands,
+                        t.indirectCommands ? "unknown" : "none", sample.finalStateNodes, sample.extractionNodes);
     text += fmt::format(" liveness(culled={},reused_allocations={}) "
                         "pool_estimated_bytes(assigned={},available={},retiring={}) "
                         "pool_total(hits={},misses={},evictions={})",
@@ -1711,6 +1725,8 @@ std::string RDGMetrics::Format(const RDGMetricsSnapshot& sample)
             node.initialResources, node.internalMemoryTransitions, node.internalTextureTransitions, node.srcStages,
             node.dstStages, sample.nodeTimingsEnabled ? fmt::format("{:.1f}", node.recordCPUUs) : "disabled");
 
+        text += fmt::format(" retained=\"{}\" consumer={} instance=\"{}\"", RetentionName(node.retention), node.retainedBy,
+                            Label(node.instanceLabel));
         if (sample.gpuTimingsEnabled)
         {
             text += fmt::format(" gpu_status={} gpu_us={}", RHIGPUTimingStatusName(node.gpuStatus),

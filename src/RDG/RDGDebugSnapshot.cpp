@@ -27,12 +27,16 @@ RDGDebugSnapshot RDGDebugSnapshot::Capture(const RenderGraph&                 gr
     {
         const RDGPassNode& node = *static_cast<const RDGPassNode*>(base);
         RDGDebugPass       pass;
-        pass.id         = node.id;
-        pass.name       = node.tag.CStr();
-        pass.type       = node.type;
-        pass.live       = node.live;
-        pass.preference = node.queuePreference;
-        pass.versions   = node.versionAccesses;
+        pass.id            = node.id;
+        pass.name          = node.tag.CStr();
+        pass.type          = node.type;
+        pass.live          = node.live;
+        pass.preference    = node.queuePreference;
+        pass.versions      = node.versionAccesses;
+        pass.contents      = node.contentAccesses;
+        pass.retention     = node.retention;
+        pass.retainedBy    = node.retainedBy;
+        pass.instanceLabel = node.instanceLabel.CStr();
         for (uint32_t i = 0; i < node.accessCount; ++i)
         {
             pass.accesses.push_back(graph.m_accesses[node.accessOffset + i]);
@@ -47,7 +51,9 @@ RDGDebugSnapshot RDGDebugSnapshot::Capture(const RenderGraph&                 gr
             RDGDebugPass& pass = result.passes[node.nodeId];
             pass.order         = order;
             pass.eligibility   = node.asyncComputeEligibility;
-            pass.queue         = mode == RDGDebugExecutionMode::Grouped ? node.plannedQueue : RHICommandContextType::eGraphics;
+            pass.queue         = mode == RDGDebugExecutionMode::Grouped  ? node.plannedQueue
+                               : mode == RDGDebugExecutionMode::Transfer ? RHICommandContextType::eTransfer
+                                                                         : RHICommandContextType::eGraphics;
             pass.group         = mode == RDGDebugExecutionMode::Grouped ? node.submissionGroup : UINT32_MAX;
         }
     }

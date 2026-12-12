@@ -1,4 +1,5 @@
 #include "ZenRender/RDG/RDGContext.h"
+#include "ZenRender/RDG/detail/RDGPassCompiler.h"
 #include "Pipeline/PipelineCache.h"
 #include "ZenFoundation/Utils/Errors.h"
 #include "ZenRHI/RHICommandList.h"
@@ -8,7 +9,10 @@
 namespace zen::rc
 {
 RenderGraph::RenderGraph(RDGContext& context, NameID tag) :
-    m_rdgTag(tag), m_rhi(context.IsValid() ? &context.GetRHI() : nullptr), m_resolveShader(context.m_options.resolveShader), m_poolAlloc(64 * 1024)
+    m_rdgTag(tag),
+    m_rhi(context.IsValid() ? &context.GetRHI() : nullptr),
+    m_resolveShader(context.m_options.resolveShader),
+    m_poolAlloc(64 * 1024)
 {
     m_resourceManager.SetFrameArena(&m_poolAlloc);
     m_resourceManager.SetOwner(this);
@@ -29,12 +33,14 @@ ResourceRetirement RDGSubmission::Retirement() const
 }
 
 RDGContext::RDGContext(RHICommandListExecutor& executor, RDGContextOptions options) :
-    m_pRHIExecutor(&executor), m_options(std::move(options)), m_queueCapabilities(executor.GetQueueCapabilities()),
+    m_pRHIExecutor(&executor),
+    m_options(std::move(options)),
+    m_queueCapabilities(executor.GetQueueCapabilities()),
     m_rdgExecutor(this)
 {
     SetAsyncCompute(m_options.asyncCompute);
     RHIDestructionListener* expected = nullptr;
-    m_registered = executor.GetRuntime().destructionListener.compare_exchange_strong(expected, this);
+    m_registered                     = executor.GetRuntime().destructionListener.compare_exchange_strong(expected, this);
     if (m_registered)
     {
         m_pipelines = MakeUnique<PipelineCache>(executor, [this](RHIPipeline* pipeline) { DeferReleaseResource(pipeline); });
@@ -76,7 +82,7 @@ RDGContext::~RDGContext()
 void RDGContext::SetFrameNumber(uint64_t frame, RDGFrameRetirement* slot)
 {
     m_frameNumber = frame;
-    m_frame = slot;
+    m_frame       = slot;
     if (m_pipelines)
     {
         m_pipelines->SetFrameNumber(frame);
@@ -85,7 +91,7 @@ void RDGContext::SetFrameNumber(uint64_t frame, RDGFrameRetirement* slot)
 
 void RDGContext::SetAsyncCompute(bool enabled)
 {
-    m_asyncComputeStatus = ResolveAsyncComputeStatus(enabled, m_queueCapabilities);
+    m_asyncComputeStatus           = ResolveAsyncComputeStatus(enabled, m_queueCapabilities);
     m_loggedAsyncComputeSubmission = false;
 }
 
@@ -111,8 +117,8 @@ RDGSubmission RDGContext::Submit(RenderGraph& graph, RHIViewport* viewport, cons
              && graph.Check(!m_rdgExecutor.m_executing, RDGErrorCode::eLifecycle, "Recursive graph submission"))
     {
         RDGExecutor::ExecutionPlan plan;
-        RHIViewport* previous = std::exchange(m_presenting, viewport);
-        graph.m_debugCapture = options.capture;
+        RHIViewport*               previous = std::exchange(m_presenting, viewport);
+        graph.m_debugCapture                = options.capture;
         if ((viewport == nullptr || graph.RequirePresentationState(viewport->GetColorBackBuffer()))
             && m_rdgExecutor.PrepareExecution(&graph, plan)
             && graph.Check(!options.beforeRecord || options.beforeRecord(), RDGErrorCode::eSubmission,
@@ -120,10 +126,10 @@ RDGSubmission RDGContext::Submit(RenderGraph& graph, RHIViewport* viewport, cons
             && m_rdgExecutor.RefreshExecution(plan))
         {
             PendingSubmission pending;
-            pending.frame = viewport ? m_frame : nullptr;
+            pending.frame    = viewport ? m_frame : nullptr;
             pending.viewport = viewport;
             const bool queue = !options.waitForSubmission && m_pRHIExecutor->GetRuntime().thread.IsThreaded()
-                && (viewport || m_queueCapabilities.asyncSubmissionDependencies);
+                            && (viewport || m_queueCapabilities.asyncSubmissionDependencies);
             if (Record(plan, viewport, queue ? &pending : nullptr, result.m_native))
             {
                 result.m_status = queue ? RDGSubmissionStatus::eQueued : RDGSubmissionStatus::eAccepted;
@@ -154,7 +160,7 @@ RDGSubmission RDGContext::Submit(RenderGraph& graph, RHIViewport* viewport, cons
             }
         }
         graph.m_debugCapture = nullptr;
-        m_presenting = previous;
+        m_presenting         = previous;
     }
     if (AreSubmissionsBlocked())
     {
@@ -164,8 +170,10 @@ RDGSubmission RDGContext::Submit(RenderGraph& graph, RHIViewport* viewport, cons
     return result;
 }
 
-bool RDGContext::Record(RDGExecutor::ExecutionPlan& plan, RHIViewport* viewport, PendingSubmission* pending,
-                         RHIBatchResult& native)
+bool RDGContext::Record(RDGExecutor::ExecutionPlan& plan,
+                        RHIViewport*                viewport,
+                        PendingSubmission*          pending,
+                        RHIBatchResult&             native)
 {
     bool recorded = false;
     if (m_asyncComputeStatus == AsyncComputeStatus::eAvailable)
@@ -174,13 +182,15 @@ bool RDGContext::Record(RDGExecutor::ExecutionPlan& plan, RHIViewport* viewport,
     }
     else
     {
-        RHICommandList* list = AcquireList(plan.transfer && !viewport ? RHICommandContextType::eTransfer
-                                                                     : RHICommandContextType::eGraphics);
+        RHICommandList* list =
+            AcquireList(plan.transfer && !viewport ? RHICommandContextType::eTransfer : RHICommandContextType::eGraphics);
         if (plan.graph->Check(list != nullptr, RDGErrorCode::eAllocation, "Unable to acquire a command list"))
         {
-            recorded = m_rdgExecutor.ExecutePrepared(plan, list,
-                std::bind_front(&RDGContext::SubmitRecordedGraph, this, std::ref(*plan.graph), std::ref(*list), viewport,
-                                pending, std::ref(native)), pending != nullptr);
+            recorded =
+                m_rdgExecutor.ExecutePrepared(plan, list,
+                                              std::bind_front(&RDGContext::SubmitRecordedGraph, this, std::ref(*plan.graph),
+                                                              std::ref(*list), viewport, pending, std::ref(native)),
+                                              pending != nullptr);
             ReleaseList(list);
         }
     }
@@ -193,12 +203,12 @@ bool RDGContext::WaitForCompletion(const RDGSubmission& result)
     if (complete)
     {
         const RHIBatchResult& batch = result.Wait();
-        complete = Poll() && batch.submission == RHISubmissionResult::eSuccess;
+        complete                    = Poll() && batch.submission == RHISubmissionResult::eSuccess;
         for (size_t i = 0; complete && i < RHICompletionSet::kQueueCount; ++i)
         {
-            const RHICommandContextType queue = static_cast<RHICommandContextType>(i);
-            const uint64_t serial = batch.requiredSerials.Get(queue);
-            complete = !serial || m_pRHIExecutor->WaitForCompletion(queue, serial);
+            const RHICommandContextType queue  = static_cast<RHICommandContextType>(i);
+            const uint64_t              serial = batch.requiredSerials.Get(queue);
+            complete                           = !serial || m_pRHIExecutor->WaitForCompletion(queue, serial);
         }
     }
     return complete;
@@ -206,9 +216,10 @@ bool RDGContext::WaitForCompletion(const RDGSubmission& result)
 
 bool RDGContext::IsViewportResource(const RHIResource* resource) const
 {
-    return resource && ((m_presenting && (resource == m_presenting->GetColorBackBuffer()
-                         || resource == m_presenting->GetDepthStencilBackBuffer()))
-                     || (m_options.viewportResource && m_options.viewportResource(resource)));
+    return resource
+        && ((m_presenting
+             && (resource == m_presenting->GetColorBackBuffer() || resource == m_presenting->GetDepthStencilBackBuffer()))
+            || (m_options.viewportResource && m_options.viewportResource(resource)));
 }
 
 bool RDGContext::IsViewportRecreationPending(const RHIViewport* viewport) const
@@ -321,10 +332,13 @@ bool RDGContext::TimePipelineRequests() const
     return options.logging.enabled && options.preparationTimings;
 }
 
-RHIPipeline* RDGContext::GetOrCreateGfxPipeline(const RHIGfxPipelineStates& states, RHIShader* shader,
-        const RHIRenderingLayout* layout, const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
+RHIPipeline* RDGContext::GetOrCreateGfxPipeline(const RHIGfxPipelineStates&                            states,
+                                                RHIShader*                                             shader,
+                                                const RHIRenderingLayout*                              layout,
+                                                const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
 {
-    return m_pipelines ? m_pipelines->GetOrCreateGfxPipeline(states, shader, layout, constants, TimePipelineRequests()) : nullptr;
+    return m_pipelines ? m_pipelines->GetOrCreateGfxPipeline(states, shader, layout, constants, TimePipelineRequests())
+                       : nullptr;
 }
 
 RHIPipeline* RDGContext::GetOrCreateComputePipeline(RHIShader* shader)
@@ -356,8 +370,9 @@ PipelineWarmupStatus RDGContext::ExportPipelineWarmup(HeapVector<uint8_t>& bytes
     return m_pipelines ? m_pipelines->ExportPipelineWarmup(bytes) : PipelineWarmupStatus::eNoData;
 }
 
-PipelineWarmupResult RDGContext::ImportPipelineWarmup(std::span<const uint8_t> bytes, std::span<RHIShader* const> shaders,
-                                                     uint64_t configuration)
+PipelineWarmupResult RDGContext::ImportPipelineWarmup(std::span<const uint8_t>    bytes,
+                                                      std::span<RHIShader* const> shaders,
+                                                      uint64_t                    configuration)
 {
     return m_pipelines ? m_pipelines->ImportPipelineWarmup(bytes, shaders, configuration) : PipelineWarmupResult{};
 }
@@ -411,7 +426,7 @@ bool RDGContext::Poll(bool wait)
 {
     while (!m_pendingSubmissions.empty() && (wait || m_pendingSubmissions[0].ticket.IsReady()))
     {
-        PendingSubmission& pending  = m_pendingSubmissions[0];
+        PendingSubmission& pending   = m_pendingSubmissions[0];
 
         const RHIBatchResult& result = pending.ticket.Wait();
 
@@ -456,9 +471,9 @@ void RDGContext::OnResourceDestroyed(uint64_t stableId)
 }
 
 bool RDGContext::ExecuteScheduledGraph(RDGExecutor::ExecutionPlan& plan,
-                                         RHIViewport*                viewport,
-                                         PendingSubmission*          pending,
-                                         RHIBatchResult& native)
+                                       RHIViewport*                viewport,
+                                       PendingSubmission*          pending,
+                                       RHIBatchResult&             native)
 {
     RenderSubmissionUpdate update;
 
@@ -472,7 +487,8 @@ bool RDGContext::ExecuteScheduledGraph(RDGExecutor::ExecutionPlan& plan,
 
         AcquireScheduledCmdLists(plan.schedule, lists);
 
-        result = plan.graph->Check(std::find(lists.begin(), lists.end(), nullptr) == lists.end(), RDGErrorCode::eAllocation, "Unable to acquire scheduled command lists")
+        result = plan.graph->Check(std::find(lists.begin(), lists.end(), nullptr) == lists.end(), RDGErrorCode::eAllocation,
+                                   "Unable to acquire scheduled command lists")
               && m_rdgExecutor.ExecutePreparedGroups(
                   plan, lists, update.initialStates,
                   std::bind_front(&RDGContext::SubmitRecordedGroups, this, std::ref(*plan.graph), std::cref(plan.schedule),
@@ -486,12 +502,12 @@ bool RDGContext::ExecuteScheduledGraph(RDGExecutor::ExecutionPlan& plan,
 }
 
 RHISubmissionResult RDGContext::SubmitRecordedGroups(RenderGraph&                graph,
-                                                       const RDGSchedule&          schedule,
-                                                       RenderSubmissionUpdate&     update,
-                                                       VectorView<RHICommandList*> lists,
-                                                       RHIViewport*                viewport,
-                                                       PendingSubmission*          pending,
-                                                       RHIBatchResult& native)
+                                                     const RDGSchedule&          schedule,
+                                                     RenderSubmissionUpdate&     update,
+                                                     VectorView<RHICommandList*> lists,
+                                                     RHIViewport*                viewport,
+                                                     PendingSubmission*          pending,
+                                                     RHIBatchResult&             native)
 {
     Poll();
 
@@ -547,7 +563,7 @@ RHISubmissionResult RDGContext::SubmitRecordedGroups(RenderGraph&               
         graph.m_resourceManager.StageExtractions(pending->extractions);
 
         pending->ticket = pending->viewport != nullptr ? m_pRHIExecutor->SubmitFrame(submissions, viewport, update.state)
-                                                    : m_pRHIExecutor->SubmitQueuedGroups(submissions, update.state);
+                                                       : m_pRHIExecutor->SubmitQueuedGroups(submissions, update.state);
 
         if (pending->ticket.IsValid())
         {
@@ -631,7 +647,7 @@ void RDGContext::LogAsyncComputeSubmission(NameID graphName, uint32_t computePas
         if (serial != 0)
         {
             ZEN_LOG_INFO("Async compute in use: graph={}; passes={}; compute serial={}", graphName.ToString(), computePassCount,
-                 serial);
+                         serial);
 
             m_loggedAsyncComputeSubmission = true;
         }
@@ -639,9 +655,9 @@ void RDGContext::LogAsyncComputeSubmission(NameID graphName, uint32_t computePas
 }
 
 bool RDGContext::PrepareScheduledSubmissionHistory(const RenderGraph&      graph,
-                                                     const RDGSchedule&      schedule,
-                                                     RenderSubmissionUpdate& update,
-                                                     bool                    serializeReads)
+                                                   const RDGSchedule&      schedule,
+                                                   RenderSubmissionUpdate& update,
+                                                   bool                    serializeReads)
 {
     HeapVector<HeapVector<RenderSubmissionAccess>> accesses(schedule.groups.size());
 
@@ -707,11 +723,11 @@ bool RDGContext::PrepareGraphSubmission(const RenderGraph& graph, RHICommandList
     return valid;
 }
 
-RHISubmissionResult RDGContext::SubmitRecordedGraph(RenderGraph&        graph,
-                                                      RHICommandList&     commands,
-                                                      RHIViewport*        viewport,
-                                                      PendingSubmission*  pending,
-                                                      RHIBatchResult& native)
+RHISubmissionResult RDGContext::SubmitRecordedGraph(RenderGraph&       graph,
+                                                    RHICommandList&    commands,
+                                                    RHIViewport*       viewport,
+                                                    PendingSubmission* pending,
+                                                    RHIBatchResult&    native)
 {
     RenderSubmissionUpdate update;
 
@@ -736,12 +752,12 @@ void RDGContext::LogTransferSubmission(const RenderGraph& graph, RHICommandConte
     // Report actual accepted work once per route, rather than every upload or frame.
     if (queue == RHICommandContextType::eTransfer && !m_loggedTransferSubmission)
     {
-        const char* mode = m_queueCapabilities.AreQueuesShared(RHICommandContextType::eTransfer,
-                                                                               RHICommandContextType::eGraphics)
-                             ? "shared graphics queue (no transfer/graphics overlap)"
-                         : m_queueCapabilities.asyncSubmissionDependencies
-                             ? "async transfer (GPU timeline dependencies; no CPU completion wait)"
-                             : "synchronous transfer (CPU completion wait)";
+        const char* mode =
+            m_queueCapabilities.AreQueuesShared(RHICommandContextType::eTransfer, RHICommandContextType::eGraphics)
+                ? "shared graphics queue (no transfer/graphics overlap)"
+            : m_queueCapabilities.asyncSubmissionDependencies
+                ? "async transfer (GPU timeline dependencies; no CPU completion wait)"
+                : "synchronous transfer (CPU completion wait)";
 
         ZEN_LOG_INFO("Upload/transfer in use: {}; first submission serial={}", mode, serial);
 

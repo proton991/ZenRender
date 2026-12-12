@@ -326,6 +326,53 @@ enum class RDGNodeType : uint32_t
     eMax            = 5
 };
 
+// A dependency links to a live consumer. Following retainedBy reaches a root.
+enum class RDGRetention : uint8_t
+{
+    eCulled,
+    eCullingDisabled,
+    eCallback,
+    eSideEffect,
+    eImportedWrite,
+    eExtraction,
+    eFinalState,
+    eDependency
+};
+
+inline const char* RetentionName(RDGRetention reason)
+{
+    const char* text = "Unknown";
+    switch (reason)
+    {
+        case RDGRetention::eCulled: text = "No observable consumer"; break;
+        case RDGRetention::eCullingDisabled: text = "Culling disabled"; break;
+        case RDGRetention::eCallback: text = "Callback retained by default"; break;
+        case RDGRetention::eSideEffect: text = "Explicit side effect"; break;
+        case RDGRetention::eImportedWrite: text = "Writes an imported resource"; break;
+        case RDGRetention::eExtraction: text = "Requested extraction"; break;
+        case RDGRetention::eFinalState: text = "Required final state"; break;
+        case RDGRetention::eDependency: text = "Required by a consumer"; break;
+    }
+    return text;
+}
+
+inline const char* ContentEffectName(RDGContentEffect effect)
+{
+    const char* text = "Unknown";
+    switch (effect)
+    {
+        case RDGContentEffect::eAutomatic: text = "Automatic"; break;
+        case RDGContentEffect::eRead: text = "Read"; break;
+        case RDGContentEffect::eWrite: text = "Partial write"; break;
+        case RDGContentEffect::eReadWrite: text = "Read and update"; break;
+        case RDGContentEffect::eDiscardWrite: text = "Discard and update"; break;
+        case RDGContentEffect::eWriteProducedElements: text = "Write emitted elements"; break;
+        case RDGContentEffect::eReadProducedElements: text = "Read emitted elements"; break;
+        case RDGContentEffect::eFullWrite: text = "Full overwrite"; break;
+    }
+    return text;
+}
+
 enum class RDGQueuePreference : uint8_t
 {
     eDefault,

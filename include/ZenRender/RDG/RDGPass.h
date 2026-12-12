@@ -146,6 +146,7 @@ struct RDGPassDescBase
 
     NameID shaderProgramName;
     NameID passTag;
+    NameID instanceLabel; // Optional feature path, iteration or batch. Never a dependency key.
 
     void SetShader(RHIShader* value)
     {
@@ -929,6 +930,7 @@ public:
 
     RDGTransferPassCmdRecorder& BuildAccelerationStructure(const RHIAccelerationStructureBuildInfo& info);
 
+    RDGTransferPassCmdRecorder& SetInstanceLabel(NameID label);
     RDGTransferPassCmdRecorder& NeverCull();
 
     RDGTransferPassCmdRecorder& SetQueuePreference(RDGQueuePreference preference);
