@@ -30,3 +30,15 @@ Tests and examples default to off. CPU tests use GoogleTest and ZenRHI TestSuppo
 - [Compute readback](examples/ComputeReadback.cpp) writes a transient buffer, copies it to a host allocation and checks every element against `17 * i + 3`.
 - [Presentation](examples/Presentation.cpp) renders to an intermediate texture and samples it into a supplied backbuffer.
 - [Programming guide](docs/RDG.md) covers lifetimes, failure recovery, profiling, migration and pipeline warmup.
+
+## Optional modules
+
+The default installation exports `ZenRender::RDG`. Select additional modules at configure time. Each one can be requested by name in `find_package(ZenRender CONFIG REQUIRED COMPONENTS ...)`.
+
+| CMake setting | Target | Purpose |
+| --- | --- | --- |
+| `ZENRENDER_BUILD_RENDERER=ON` | `ZenRender::Renderer` | [Typed feature pipelines, view histories and shader replacement](docs/Renderer.md) |
+| `ZENRENDER_BUILD_SCENE=ON` | `ZenRender::Scene` | A small borrowed view of packed geometry and visible draws |
+| `ZENRENDER_BUILD_FEATURES=ON` | `ZenRender::Features` | Texture import and copy, plus indexed scene drawing when Scene is enabled. Enables Renderer. |
+
+Enable `ZENRENDER_ENABLE_ASYNC_PIPELINES=ON` for optional pipeline preparation on the existing ZenRHI executor. This switch is independent of the renderer and of async compute. The [shader build tool](tools/Shader/README.md) is also optional. Applications can supply compiled shaders directly.
