@@ -37,6 +37,8 @@ The context shares one bounded graphics, compute and ray tracing cache between e
 
 Enable `SetPipelineWarmupCollection(true, configuration)` with an application-defined fingerprint of compatible settings. Export into a byte vector and save only on `eSuccess`. The database is bounded to 4 MiB. Write a temporary file in the same directory and atomically replace the old file after a successful write. On a later launch, size-check input before reading it and pass the bytes, the current device's candidate shaders and the same fingerprint to `ImportPipelineWarmup`. Match by shader content across devices. Missing shaders and unsupported descriptions can be skipped. Continue cold on invalid, stale or unavailable optional data. A required pipeline failure still fails graph preparation. Keep the backend's opaque native pipeline snapshot in a separate file and supply its seed before device creation.
 
+Version 2 of the warmup database stores the render rectangle whenever either the viewport or scissor is static. Supply a positive extent for these variants. With both states dynamic, a resize can reuse the same pipeline. Version 1 databases return `eUnsupportedVersion` because they lack the baked rectangle. Rebuild them through normal collection.
+
 ### Optional asynchronous preparation
 
 The default build uses synchronous creation. Configure ZenRender with `-DZENRENDER_ENABLE_ASYNC_PIPELINES=ON` and a ZenRHI build that provides `RHIPipelineTicket` to enable `RDGContext::TryPreparePipeline`. The API accepts a compute, graphics or ray-tracing creation description. Graphics requests can include the same specialization map used by the live pass.

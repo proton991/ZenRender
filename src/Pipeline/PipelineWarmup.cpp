@@ -8,10 +8,10 @@ namespace zen::rc
 {
 namespace
 {
-// Version 1 is a little-endian word stream. Every shader stage currently uses
-// the "main" entry point. A different entry point contract needs a new schema.
+// Version 2 adds the rectangle for static viewport or scissor state. Version 1
+// cannot reconstruct these pipelines. Words are little-endian and stages use "main".
 constexpr uint32_t kMagic          = 0x4f53505a; // ZPSO
-constexpr uint32_t kVersion        = 1;
+constexpr uint32_t kVersion        = 2;
 constexpr uint32_t kMain           = 0x6e69616d;
 constexpr size_t   kHeaderBytes    = 8 * sizeof(uint32_t);
 constexpr size_t   kMaxRecordWords = 4094; // Includes the two shader digest words.
@@ -106,6 +106,11 @@ public:
     void Field(uint32_t& value)
     {
         value = Word();
+    }
+
+    void Field(int32_t& value)
+    {
+        value = std::bit_cast<int32_t>(Word());
     }
 
     void Field(uint64_t& value)

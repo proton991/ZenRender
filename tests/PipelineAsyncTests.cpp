@@ -48,8 +48,9 @@ TEST(PipelinePreparation, RepeatedPollAndLiveUseJoinOneJob)
 
 TEST(PipelinePreparation, InlineGraphicsAndRayTracingShareLiveKeys)
 {
-    PipelineDevice                                  device(RHIExecutionMode::eInline);
-    RHIRenderingLayout                              layout;
+    PipelineDevice     device(RHIExecutionMode::eInline);
+    RHIRenderingLayout layout;
+    layout.SetRenderArea(2, 4, 512, 256);
     RHIGfxPipelineCreateInfo                        graphics{device.shader.Get(), {}, &layout};
     HashMap<uint32_t, RHIShaderSpecializationValue> constants{{17, 42u}, {3, 1.5f}};
     ASSERT_EQ(device.context.TryPreparePipeline(graphics, constants).status, Status::eReady);
@@ -60,6 +61,14 @@ TEST(PipelinePreparation, InlineGraphicsAndRayTracingShareLiveKeys)
     constants[17] = 2u;
     ASSERT_EQ(device.context.TryPreparePipeline(graphics, constants).status, Status::eReady);
     EXPECT_NE(first, device.context.GetOrCreateGfxPipeline(graphics.states, graphics.pShader, &layout, constants));
+    // Translate without changing the extent. The previous ready entry must not mask the new preparation.
+    layout.SetRenderArea(8, 16, 512, 256);
+    ASSERT_EQ(device.context.TryPreparePipeline(graphics, reordered).status, Status::eReady);
+    EXPECT_EQ(device.backend->pipelineCount, 3u);
+    EXPECT_NE(first, device.context.GetOrCreateGfxPipeline(graphics.states, graphics.pShader, &layout, reordered));
+    layout.renderArea = Rect2<int>(INT32_MIN, INT32_MAX, 0, 16);
+    EXPECT_EQ(device.context.TryPreparePipeline(graphics, reordered).error.code, RHIErrorCode::eInvalidArgument);
+    EXPECT_EQ(device.context.GetOrCreateGfxPipeline(graphics.states, graphics.pShader, &layout, reordered), nullptr);
 
     RHIShaderCreateInfo shaderInfo;
     shaderInfo.spirv = MakeRefCountPtr<RHIShaderGroupSPIRV>();
@@ -71,7 +80,7 @@ TEST(PipelinePreparation, InlineGraphicsAndRayTracingShareLiveKeys)
     rays.groups.push_back({RHIRayTracingShaderGroupType::eRayGeneration, 0});
     ASSERT_EQ(device.context.TryPreparePipeline(rays).status, Status::eReady);
     EXPECT_NE(device.context.GetOrCreateRayTracingPipeline(rays), nullptr);
-    EXPECT_EQ(device.backend->pipelineCount, 3u);
+    EXPECT_EQ(device.backend->pipelineCount, 4u);
 }
 
 TEST(PipelinePreparation, FailedJobAllowsImmediateDemandRetry)
@@ -123,7 +132,8 @@ TEST(PipelinePreparation, FullPendingSetDefersNewKeysAndInvalidationClearsSlots)
 {
     PipelineDevice device;
     ASSERT_TRUE(device.HoldWorker());
-    RHIRenderingLayout        layout;
+    RHIRenderingLayout layout;
+    layout.SetRenderArea(0, 0, 512, 256);
     RHIGfxPipelineCreateInfo  info{device.shader.Get(), {}, &layout};
     PipelinePreparationResult result;
     for (uint32_t index = 0; index < 128; ++index)

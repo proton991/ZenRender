@@ -79,6 +79,8 @@ private:
         uint64_t                                                   shaderId;
         SmallVector<uint32_t, 64 + 20 * MAX_NUM_COLOR_ATTACHMENTS> words;
         size_t                                                     hash{0};
+        // Derived from the encoded fields. A backend may accept a layout that cannot be replayed.
+        bool validForWarmup{true};
 
         explicit PipelineKey(const RHIShader& shader, RHIPipelineType type);
         void                       AddWord(uint32_t value);

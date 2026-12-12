@@ -49,16 +49,34 @@ void FixedFields(Archive& archive, Raster& raster, Samples& samples, Depth& dept
     Fields(archive, blend.blendConstants.r, blend.blendConstants.g, blend.blendConstants.b, blend.blendConstants.a);
 }
 
+// Native creation evaluates Rect2<int>::Width/Height even for dynamic state.
+// Check the difference before narrowing. Only a baked rectangle needs a positive extent.
+inline bool RenderAreaFits(const Rect2<int>& area, int minimumExtent)
+{
+    const int64_t width  = int64_t(area.maxX) - area.minX;
+    const int64_t height = int64_t(area.maxY) - area.minY;
+    return width >= minimumExtent && width <= INT32_MAX && height >= minimumExtent && height <= INT32_MAX;
+}
+
 template <class Archive, class State, class Layout> bool GraphicsFields(Archive& archive, State& state, Layout& layout)
 {
     archive.Field(state.primitiveType);
     FixedFields(archive, state.rasterizationState, state.multiSampleState, state.depthStencilState, state.colorBlendState);
     Fields(archive, state.dynamicStates.enabledStates, layout.numColorRenderTargets, layout.hasDepthStencilRT);
 
-    const bool valid = layout.numColorRenderTargets <= MAX_NUM_COLOR_ATTACHMENTS
-                    && state.colorBlendState.attachmentIdx <= MAX_NUM_COLOR_ATTACHMENTS;
+    bool valid = layout.numColorRenderTargets <= MAX_NUM_COLOR_ATTACHMENTS
+              && state.colorBlendState.attachmentIdx <= MAX_NUM_COLOR_ATTACHMENTS;
     if (valid)
     {
+        // A single static viewport or scissor bakes the layout rectangle into the PSO.
+        const bool dynamicViewport = state.dynamicStates.enabledStates.test(ToUnderlying(RHIDynamicState::eViewport));
+        const bool dynamicScissor  = state.dynamicStates.enabledStates.test(ToUnderlying(RHIDynamicState::eScissor));
+        if (!dynamicViewport || !dynamicScissor)
+        {
+            Fields(archive, layout.renderArea.minX, layout.renderArea.minY, layout.renderArea.maxX, layout.renderArea.maxY);
+            valid = RenderAreaFits(layout.renderArea, 1)
+                 && (dynamicScissor || (layout.renderArea.minX >= 0 && layout.renderArea.minY >= 0));
+        }
         for (uint32_t i = 0; i < layout.numColorRenderTargets; ++i)
         {
             archive.Field(layout.colorRenderTargets[i]);

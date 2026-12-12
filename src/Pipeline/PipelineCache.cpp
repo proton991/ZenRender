@@ -27,7 +27,8 @@ SortedConstants SortConstants(const HashMap<uint32_t, RHIShaderSpecializationVal
 bool ValidGraphicsLayout(const RHIGfxPipelineStates& states, const RHIRenderingLayout* layout, const RHIDeviceRuntime& runtime)
 {
     bool valid = layout && layout->numColorRenderTargets <= MAX_NUM_COLOR_ATTACHMENTS
-              && states.colorBlendState.attachmentIdx <= MAX_NUM_COLOR_ATTACHMENTS;
+              && states.colorBlendState.attachmentIdx <= MAX_NUM_COLOR_ATTACHMENTS
+              && pipeline::RenderAreaFits(layout->renderArea, 0);
     for (uint32_t index = 0; valid && index < layout->GetTotalNumRenderTargets(); ++index)
     {
         const RHIRenderTarget& target =
@@ -194,7 +195,7 @@ PipelineCache::PipelineKey PipelineCache::MakeGraphicsKey(const RHIShader&      
                                                           std::span<const RHIShaderCreateInfo::Specialization> sorted)
 {
     PipelineKey key(shader, RHIPipelineType::eGraphics);
-    pipeline::GraphicsFields(key, states, layout);
+    key.validForWarmup = pipeline::GraphicsFields(key, states, layout);
     key.Field(uint64_t(sorted.size()));
     for (const RHIShaderCreateInfo::Specialization& constant : sorted)
     {
@@ -314,7 +315,7 @@ PipelineCache::ResidentCache::iterator PipelineCache::Publish(PipelineKey&& key,
 
 void PipelineCache::CollectOnce(ResidentCache::iterator it, const RHIShader& shader)
 {
-    if (m_collecting && !it->second.collected)
+    if (m_collecting && it->first.validForWarmup && !it->second.collected)
     {
         Collect(it->first, shader);
         it->second.collected = true;

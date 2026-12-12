@@ -31,6 +31,15 @@ struct PipelineCacheTestAccess
         EXPECT_EQ(cache.find(first)->second, 11);
         EXPECT_EQ(cache.find(second)->second, 29);
     }
+
+    // Bypass the live eligibility check to simulate an invalid record with a correct checksum.
+    static void AppendUncheckedGraphics(PipelineCache&              cache,
+                                        RHIShader*                  shader,
+                                        const RHIGfxPipelineStates& states,
+                                        const RHIRenderingLayout&   layout)
+    {
+        cache.Collect(Key(shader, states, layout), *shader);
+    }
 };
 
 namespace
@@ -84,6 +93,7 @@ struct Workload
         states.depthStencilState.backOp.reference  = 13;
         states.multiSampleState.sampleMasks       ^= uint64_t(1) << 36;
         states.dynamicStates.Enable(RHIDynamicState::eViewport, RHIDynamicState::eScissor);
+        layout.SetRenderArea(3, 5, 640, 360);
         layout.numColorRenderTargets           = 1;
         layout.colorRenderTargets[0].format    = DataFormat::eR16G16B16A16SFloat;
         layout.hasDepthStencilRT               = true;
@@ -146,8 +156,20 @@ TEST(PipelineCache, PipelineKeysCompareDescriptorsAndSurviveHashCollisions)
     RHIRenderingLayout other            = layout;
     other.colorRenderTargets[0].loadOp  = RHIRenderTargetLoadOp::eLoad;
     other.colorRenderTargets[0].storeOp = RHIRenderTargetStoreOp::eNone;
-    other.SetRenderArea(3, 5, 13, 17);
     EXPECT_TRUE(key == Access::Key(shader, base, other));
+
+    // Either static state bakes the rectangle. A fully dynamic pipeline ignores it.
+    other.SetRenderArea(7, 11, 320, 180);
+    EXPECT_NE(key, Access::Key(shader, base, other));
+    for (RHIDynamicState dynamic : {RHIDynamicState::eViewport, RHIDynamicState::eScissor})
+    {
+        RHIGfxPipelineStates mixed = base;
+        mixed.dynamicStates.Enable(dynamic);
+        EXPECT_NE(Access::Key(shader, mixed, layout), Access::Key(shader, mixed, other));
+    }
+    EXPECT_EQ(Access::Key(shader, work.states, layout), Access::Key(shader, work.states, other));
+
+    other                                  = layout;
     other.colorRenderTargets[0].numSamples = SampleCount::e4;
     EXPECT_FALSE(key == Access::Key(shader, base, other));
     other                   = layout;
@@ -182,7 +204,8 @@ TEST(PipelineWarmup, ReusesAllKindsOnFreshDeviceAndReexportsIdenticalDescription
     {
         Device   source;
         Workload work(source);
-        firstId = work.compute->GetStableId();
+        work.states.dynamicStates = {};
+        firstId                   = work.compute->GetStableId();
         ASSERT_NE(source.cache.GetOrCreateComputePipeline(work.compute.Get(), false), nullptr);
         source.cache.SetPipelineWarmupCollection(true, configuration);
         ASSERT_NE(source.cache.GetOrCreateComputePipeline(work.compute.Get(), false), nullptr);
@@ -196,8 +219,9 @@ TEST(PipelineWarmup, ReusesAllKindsOnFreshDeviceAndReexportsIdenticalDescription
         ASSERT_EQ(source.cache.ExportPipelineWarmup(bytes), PipelineWarmupStatus::eSuccess);
     }
 
-    Device     target;
-    Workload   work(target);
+    Device   target;
+    Workload work(target);
+    work.states.dynamicStates = {};
     RHIShader* shaders[]{work.rays.Get(), work.graphics.Get(), work.compute.Get()};
     ASSERT_NE(work.compute->GetStableId(), firstId);
     target.cache.SetPipelineWarmupCollection(true, configuration);
@@ -214,6 +238,44 @@ TEST(PipelineWarmup, ReusesAllKindsOnFreshDeviceAndReexportsIdenticalDescription
     HeapVector<uint8_t> reexported;
     ASSERT_EQ(target.cache.ExportPipelineWarmup(reexported), PipelineWarmupStatus::eSuccess);
     EXPECT_TRUE(std::ranges::equal(reexported, bytes));
+    RHIPipeline* original = target.rhi.createdPipelines[1];
+    work.layout.SetRenderArea(3, 5, 1280, 720);
+    RHIPipeline* resized =
+        target.cache.GetOrCreateGfxPipeline(work.states, work.graphics.Get(), &work.layout, {{5, true}, {13, 1.25f}}, false);
+    ASSERT_NE(resized, nullptr);
+    EXPECT_NE(resized, original);
+}
+
+TEST(PipelineWarmup, EmptyStaticAreaIsNotCollectedAndInvalidExtentsRejectTheWholeImport)
+{
+    Device   source;
+    Workload work(source);
+    source.cache.SetPipelineWarmupCollection(true);
+    ASSERT_NE(source.cache.GetOrCreateComputePipeline(work.compute.Get(), false), nullptr);
+    work.states.dynamicStates = {};
+    work.layout.renderArea    = {};
+    // The fake device accepts an empty static layout. It must not poison valid recipes.
+    ASSERT_NE(source.cache.GetOrCreateGfxPipeline(work.states, work.graphics.Get(), &work.layout, {}, false), nullptr);
+    HeapVector<uint8_t> bytes;
+    ASSERT_EQ(source.cache.ExportPipelineWarmup(bytes), PipelineWarmupStatus::eSuccess);
+    Device     target;
+    Workload   available(target);
+    RHIShader* shaders[]{available.compute.Get(), available.graphics.Get()};
+    ASSERT_EQ(target.cache.ImportPipelineWarmup(bytes, shaders).warmed, 1u);
+
+    // Only the viewport is static, so a negative origin alone is not a reason to reject.
+    work.states.dynamicStates.Enable(RHIDynamicState::eScissor);
+    for (const Rect2<int>& area : {Rect2<int>(0, 16), Rect2<int>(INT32_MIN, INT32_MAX, 0, 16)})
+    {
+        source.cache.SetPipelineWarmupCollection(true);
+        ASSERT_NE(source.cache.GetOrCreateComputePipeline(work.compute.Get(), false), nullptr);
+        work.layout.renderArea = area;
+        PipelineCacheTestAccess::AppendUncheckedGraphics(source.cache, work.graphics.Get(), work.states, work.layout);
+        ASSERT_EQ(source.cache.ExportPipelineWarmup(bytes), PipelineWarmupStatus::eSuccess);
+        target.cache.Invalidate();
+        EXPECT_EQ(target.cache.ImportPipelineWarmup(bytes, shaders).status, PipelineWarmupStatus::eInvalidData);
+        EXPECT_EQ(target.rhi.pipelineCount, 1u);
+    }
 }
 
 TEST(PipelineWarmup, RejectsMalformedOrStaleInputBeforeCreationAndSkipsUnavailableShaders)
@@ -235,8 +297,8 @@ TEST(PipelineWarmup, RejectsMalformedOrStaleInputBeforeCreationAndSkipsUnavailab
     HeapVector<uint8_t> corrupt  = bytes;
     corrupt.back()              ^= 1;
     EXPECT_EQ(target.cache.ImportPipelineWarmup(corrupt, shaders, 7).status, PipelineWarmupStatus::eInvalidData);
-    corrupt     = bytes;
-    corrupt[4] ^= 1;
+    corrupt    = bytes;
+    corrupt[4] = 1; // Version 1 omitted the static viewport and scissor rectangle.
     EXPECT_EQ(target.cache.ImportPipelineWarmup(corrupt, shaders, 7).status, PipelineWarmupStatus::eUnsupportedVersion);
     corrupt.resize(kMaxPipelineWarmupBytes + 1);
     EXPECT_EQ(target.cache.ImportPipelineWarmup(corrupt, shaders, 7).status, PipelineWarmupStatus::eLimitExceeded);
