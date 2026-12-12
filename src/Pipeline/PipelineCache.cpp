@@ -4,11 +4,57 @@
 #include "ZenRHI/DynamicRHI.h"
 #include <algorithm>
 #include <bit>
+#include <optional>
 
 namespace zen::rc
 {
 namespace
 {
+using SortedConstants = SmallVector<RHIShaderCreateInfo::Specialization, 8>;
+
+SortedConstants SortConstants(const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
+{
+    SortedConstants sorted;
+    sorted.reserve(constants.size());
+    for (const HashMap<uint32_t, RHIShaderSpecializationValue>::value_type& item : constants)
+    {
+        sorted.emplace_back(item.first, item.second);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+}
+
+bool ValidGraphicsLayout(const RHIGfxPipelineStates& states, const RHIRenderingLayout* layout, const RHIDeviceRuntime& runtime)
+{
+    bool valid = layout && layout->numColorRenderTargets <= MAX_NUM_COLOR_ATTACHMENTS
+              && states.colorBlendState.attachmentIdx <= MAX_NUM_COLOR_ATTACHMENTS;
+    for (uint32_t index = 0; valid && index < layout->GetTotalNumRenderTargets(); ++index)
+    {
+        const RHIRenderTarget& target =
+            index < layout->numColorRenderTargets ? layout->colorRenderTargets[index] : layout->depthStencilRenderTarget;
+        valid = (!target.pTexture || target.pTexture->GetRuntime() == &runtime)
+             && (!target.pTextureView
+                 || (target.pTexture && target.pTextureView->GetRuntime() == &runtime
+                     && target.pTextureView->GetTexture() == target.pTexture));
+    }
+    return valid;
+}
+
+template <class Cache> void EraseRequests(Cache& cache, std::optional<uint64_t> shaderId)
+{
+    if (shaderId)
+    {
+        for (auto it = cache.begin(); it != cache.end();)
+        {
+            it = it->first.shaderId == *shaderId ? cache.erase(it) : std::next(it);
+        }
+    }
+    else
+    {
+        cache.clear();
+    }
+}
+
 RHIPipeline* CreateGraphicsPipeline(DynamicRHI&                                            rhi,
                                     RHIShader*                                             shader,
                                     const RHIGfxPipelineStates&                            states,
@@ -51,15 +97,32 @@ PipelineCache::~PipelineCache()
     }
 }
 
-void PipelineCache::Invalidate()
+void PipelineCache::Invalidate(const RHIShader* shader)
 {
-    ++m_pipelineMetrics.invalidations;
-    m_pipelineMetrics.invalidatedEntries += m_pipelineCache.size();
-    for (const ResidentCache::value_type& entry : m_pipelineCache)
+    if (!shader || shader->GetRuntime() == &m_runtime)
     {
-        m_deferDestroy(entry.second.pipeline);
+        // The shader may be borrowed from the last pipeline retired below.
+        const std::optional<uint64_t> shaderId = shader ? std::optional<uint64_t>(shader->GetStableId()) : std::nullopt;
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+        EraseRequests(m_pending, shaderId);
+#endif
+        EraseRequests(m_failedPipelines, shaderId);
+        ++m_pipelineMetrics.invalidations;
+        for (auto it = m_pipelineCache.begin(); it != m_pipelineCache.end();)
+        {
+            if (!shaderId || it->first.shaderId == *shaderId)
+            {
+                RHIPipeline* pipeline = it->second.pipeline;
+                it                    = m_pipelineCache.erase(it);
+                ++m_pipelineMetrics.invalidatedEntries;
+                m_deferDestroy(pipeline);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
-    m_pipelineCache.clear();
 }
 
 PipelineCache::PipelineKey::PipelineKey(const RHIShader& shader, RHIPipelineType type) : shaderId(shader.GetStableId())
@@ -121,15 +184,17 @@ PipelineCache::PipelineKey PipelineCache::MakePipelineKey(RHIShader*            
                                                           const RHIRenderingLayout*   layout,
                                                           const Specializations&      constants)
 {
-    PipelineKey key(*shader, RHIPipelineType::eGraphics);
-    pipeline::GraphicsFields(key, *states, *layout);
-    SmallVector<RHIShaderCreateInfo::Specialization, 8> sorted;
-    sorted.reserve(constants.size());
-    for (const Specializations::value_type& item : constants)
-    {
-        sorted.emplace_back(item.first, item.second);
-    }
-    std::sort(sorted.begin(), sorted.end());
+    const SortedConstants sorted = SortConstants(constants);
+    return MakeGraphicsKey(*shader, *states, *layout, sorted);
+}
+
+PipelineCache::PipelineKey PipelineCache::MakeGraphicsKey(const RHIShader&                                     shader,
+                                                          const RHIGfxPipelineStates&                          states,
+                                                          const RHIRenderingLayout&                            layout,
+                                                          std::span<const RHIShaderCreateInfo::Specialization> sorted)
+{
+    PipelineKey key(shader, RHIPipelineType::eGraphics);
+    pipeline::GraphicsFields(key, states, layout);
     key.Field(uint64_t(sorted.size()));
     for (const RHIShaderCreateInfo::Specialization& constant : sorted)
     {
@@ -146,13 +211,7 @@ RHIPipeline* PipelineCache::GetOrCreateGfxPipeline(const RHIGfxPipelineStates& s
                                                    Request                     request)
 {
     RHIPipeline* pipeline = nullptr;
-    if (layout != nullptr
-        && (layout->numColorRenderTargets > MAX_NUM_COLOR_ATTACHMENTS
-            || states.colorBlendState.attachmentIdx > MAX_NUM_COLOR_ATTACHMENTS))
-    {
-        ZEN_LOG_ERROR("Pipeline cache attachment count exceeds the supported limit");
-    }
-    else if (layout != nullptr)
+    if (ValidGraphicsLayout(states, layout, m_runtime))
     {
         pipeline = GetOrCreate(
             shader, timed, request, [&] { return MakePipelineKey(shader, &states, layout, constants); },
@@ -199,25 +258,39 @@ RHIPipeline* PipelineCache::GetOrCreate(RHIShader* shader, bool timed, Request r
         else
         {
             ++m_pipelineMetrics.misses;
+            RHIPipeline* created       = nullptr;
+            bool         allowCreation = true;
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+            if (!m_pending.empty())
+            {
+                const auto pending = m_pending.find(key);
+                if (pending != m_pending.end())
+                {
+                    ScopedMetricsTimer          joinTimer(timed, m_pipelineMetrics.creationCPUUs);
+                    RHIResourcePtr<RHIPipeline> ready;
+                    const RHIWaitResult         joined = Resolve(pending, ready, true);
+                    created                            = ready.Detach();
+                    // A failed optional job is never a negative cache entry for live work.
+                    allowCreation = joined.outcome == RHIWaitOutcome::eFailed && !m_rhi.AreSubmissionsBlocked();
+                }
+            }
+#endif
             const FailureCache::iterator failure = m_failedPipelines.find(key);
-            if (failure == m_failedPipelines.end() || m_frameNumber >= failure->second.retryFrame)
+            if (allowCreation && (failure == m_failedPipelines.end() || m_frameNumber >= failure->second.retryFrame))
             {
                 ScopedMetricsTimer creationTimer(timed, m_pipelineMetrics.creationCPUUs);
-                RHIPipeline*       created = create();
-                if (created != nullptr)
-                {
-                    ++m_pipelineMetrics.creations;
-                    creationTimer.Stop();
-                    m_failedPipelines.erase(key);
-                    it = m_pipelineCache.try_emplace(std::move(key), Entry{created}).first;
-                }
-                else if (request == Request::eLive)
+                created = create();
+                if (!created && request == Request::eLive)
                 {
                     // A failed optional import must never delay required work.
                     RecordPipelineFailure(key);
                 }
             }
-            if (it == m_pipelineCache.end())
+            if (created)
+            {
+                it = Publish(std::move(key), created);
+            }
+            else
             {
                 ++m_pipelineMetrics.failures;
             }
@@ -226,15 +299,153 @@ RHIPipeline* PipelineCache::GetOrCreate(RHIShader* shader, bool timed, Request r
         if (it != m_pipelineCache.end())
         {
             result = it->second.pipeline;
-            if (m_collecting && !it->second.collected)
-            {
-                Collect(it->first, *shader);
-                it->second.collected = true;
-            }
+            CollectOnce(it, *shader);
         }
     }
     return result;
 }
+
+PipelineCache::ResidentCache::iterator PipelineCache::Publish(PipelineKey&& key, RHIPipeline* pipeline)
+{
+    ++m_pipelineMetrics.creations;
+    m_failedPipelines.erase(key);
+    return m_pipelineCache.try_emplace(std::move(key), Entry{pipeline}).first;
+}
+
+void PipelineCache::CollectOnce(ResidentCache::iterator it, const RHIShader& shader)
+{
+    if (m_collecting && !it->second.collected)
+    {
+        Collect(it->first, shader);
+        it->second.collected = true;
+    }
+}
+
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+RHIWaitResult PipelineCache::Resolve(PendingCache::iterator pending, RHIResourcePtr<RHIPipeline>& output, bool wait)
+{
+    const RHIWaitResult result = pending->second.Take(output, wait);
+    if (result.outcome != RHIWaitOutcome::eIncomplete)
+    {
+        m_pending.erase(pending);
+    }
+    return result;
+}
+
+PipelinePreparationResult PipelineCache::PollPreparation(PendingCache::iterator pending,
+                                                         PipelineKey&&          key,
+                                                         const RHIShader&       shader)
+{
+    PipelinePreparationResult   result;
+    RHIResourcePtr<RHIPipeline> output;
+    const RHIWaitResult         ready = Resolve(pending, output, false);
+    if (ready)
+    {
+        CollectOnce(Publish(std::move(key), output.Detach()), shader);
+        result.status = PipelinePreparationStatus::eReady;
+    }
+    else if (ready.outcome == RHIWaitOutcome::eIncomplete)
+    {
+        result.status = PipelinePreparationStatus::ePending;
+    }
+    else
+    {
+        ++m_pipelineMetrics.failures;
+        result.error = ready.error;
+    }
+    return result;
+}
+
+template <class Queue> PipelinePreparationResult PipelineCache::Prepare(PipelineKey&& key, const RHIShader& shader, Queue queue)
+{
+    PipelinePreparationResult result;
+    const auto                resident = m_pipelineCache.find(key);
+    if (m_rhi.AreSubmissionsBlocked())
+    {
+        result.error = m_rhi.GetTerminalError();
+    }
+    else if (resident != m_pipelineCache.end())
+    {
+        ++m_pipelineMetrics.requests;
+        ++m_pipelineMetrics.hits;
+        CollectOnce(resident, shader);
+        result.status = PipelinePreparationStatus::eReady;
+    }
+    else
+    {
+        auto pending = m_pending.find(key);
+        if (pending == m_pending.end() && m_pending.size() < m_pending.capacity())
+        {
+            RHIPipelineTicket           ticket;
+            const RHIJobAdmissionResult admission = queue(ticket);
+            if (admission)
+            {
+                ++m_pipelineMetrics.requests;
+                ++m_pipelineMetrics.misses;
+                pending = m_pending.try_emplace(key, std::move(ticket)).first;
+            }
+            else if (admission.admission != RHIJobAdmission::eQueueFull)
+            {
+                result.error = admission.error;
+            }
+        }
+        if (pending != m_pending.end())
+        {
+            result = PollPreparation(pending, std::move(key), shader);
+        }
+        else if (!result.error.IsFailure())
+        {
+            result.status = PipelinePreparationStatus::eBusy;
+        }
+    }
+    return result;
+}
+
+PipelinePreparationResult PipelineCache::TryPreparePipeline(RHICommandListExecutor&             executor,
+                                                            const RHIComputePipelineCreateInfo& info)
+{
+    PipelinePreparationResult result{
+        PipelinePreparationStatus::eFailed,
+        MakeRHIError(RHIErrorCode::eInvalidArgument, "Compute pipeline preparation", __FILE__, __LINE__)};
+    if (&executor == &m_rhi && info.pShader && info.pShader->GetRuntime() == &m_runtime)
+    {
+        result = Prepare(PipelineKey(*info.pShader, RHIPipelineType::eCompute), *info.pShader,
+                         [&](RHIPipelineTicket& ticket) { return executor.TryCreatePipeline(info, ticket); });
+    }
+    return result;
+}
+
+PipelinePreparationResult PipelineCache::TryPreparePipeline(RHICommandListExecutor&                executor,
+                                                            const RHIRayTracingPipelineCreateInfo& info)
+{
+    PipelinePreparationResult result{
+        PipelinePreparationStatus::eFailed,
+        MakeRHIError(RHIErrorCode::eInvalidArgument, "Ray tracing pipeline preparation", __FILE__, __LINE__)};
+    if (&executor == &m_rhi && info.pShader && info.pShader->GetRuntime() == &m_runtime)
+    {
+        result = Prepare(MakePipelineKey(info), *info.pShader,
+                         [&](RHIPipelineTicket& ticket) { return executor.TryCreatePipeline(info, ticket); });
+    }
+    return result;
+}
+
+PipelinePreparationResult PipelineCache::TryPreparePipeline(RHICommandListExecutor&         executor,
+                                                            const RHIGfxPipelineCreateInfo& info,
+                                                            const Specializations&          constants)
+{
+    PipelinePreparationResult result{
+        PipelinePreparationStatus::eFailed,
+        MakeRHIError(RHIErrorCode::eInvalidArgument, "Graphics pipeline preparation", __FILE__, __LINE__)};
+    if (&executor == &m_rhi && info.pShader && info.pShader->GetRuntime() == &m_runtime
+        && ValidGraphicsLayout(info.states, info.pRenderingLayout, m_runtime))
+    {
+        const SortedConstants sorted = SortConstants(constants);
+        result = Prepare(MakeGraphicsKey(*info.pShader, info.states, *info.pRenderingLayout, sorted), *info.pShader,
+                         [&](RHIPipelineTicket& ticket) { return executor.TryCreatePipeline(info, ticket, sorted); });
+    }
+    return result;
+}
+#endif
 
 void PipelineCache::RecordPipelineFailure(const PipelineKey& key)
 {

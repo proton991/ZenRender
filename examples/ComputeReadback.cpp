@@ -35,19 +35,43 @@ bool VerifyPattern(RHIBuffer& readback)
     return success;
 }
 
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+bool PreparePattern(RDGContext& context, const RHIComputePipelineCreateInfo& recipe)
+{
+    const PipelinePreparationStatus status = context.TryPreparePipeline(recipe).status;
+    return status == PipelinePreparationStatus::ePending || status == PipelinePreparationStatus::eReady;
+}
+#endif
+
 bool ComputeReadback(RHICommandListExecutor& executor)
 {
     RDGContext                context(executor);
     RHIResourcePtr<RHIShader> shader =
         example::LoadShader(executor, {{RHIShaderStage::eCompute, EXAMPLE_SHADER_DIR "WritePattern.comp.spv"}});
+    bool prepared = context.IsValid() && shader;
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    const RHIComputePipelineCreateInfo recipe{shader.Get()};
+    prepared = prepared && PreparePattern(context, recipe);
+    if (prepared)
+    {
+        // Simulate discarding a prepared variant before it sees any recorded work.
+        context.InvalidateShaderPipelines(*shader);
+        prepared = PreparePattern(context, recipe);
+    }
+#endif
     RHIBufferCreateInfo desc{};
     desc.allocateType = RHIBufferAllocateType::eCPURead;
     desc.size         = kBytes;
     desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
     RHIResourcePtr<RHIBuffer> readback = RHIResourcePtr<RHIBuffer>::Adopt(executor.CreateBuffer(desc));
 
-    bool success                       = false;
-    if (context.IsValid() && shader && readback)
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    // The synchronous buffer factory followed preparation on the ordered worker.
+    prepared = prepared && context.TryPreparePipeline(recipe).status == PipelinePreparationStatus::eReady;
+    const PipelineCacheMetrics before = context.GetPipelineCacheMetrics();
+#endif
+    bool success = false;
+    if (prepared && readback)
     {
         RenderGraph graph(context, "ComputeReadback");
         if (graph.Begin())
@@ -68,6 +92,10 @@ bool ComputeReadback(RHICommandListExecutor& executor)
             });
             graph.AddTransferPass("CopyResult").CopyBuffer(written, output, {0, 0, kBytes});
             success = graph.End() && example::SubmitAndWait(executor, context, graph) && VerifyPattern(*readback);
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+            const PipelineCacheMetrics live = context.GetPipelineCacheMetrics().Since(before);
+            success                         = success && live.hits != 0 && live.creations == 0;
+#endif
         }
     }
     return success;

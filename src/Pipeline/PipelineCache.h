@@ -5,6 +5,9 @@
 #include "ZenFoundation/Templates/LRUCache.h"
 #include "ZenFoundation/Templates/SmallVector.h"
 #include "ZenRHI/RHIResource.h"
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+#    include "ZenRHI/RHICommandListExecutor.h"
+#endif
 #include <functional>
 
 namespace zen
@@ -41,7 +44,14 @@ public:
     RHIPipeline* GetOrCreateRayTracingPipeline(const RHIRayTracingPipelineCreateInfo& info,
                                                bool                                   timed,
                                                Request                                request = Request::eLive);
-    void         Invalidate();
+    void         Invalidate(const RHIShader* shader = nullptr);
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    PipelinePreparationResult TryPreparePipeline(RHICommandListExecutor& executor, const RHIComputePipelineCreateInfo& info);
+    PipelinePreparationResult TryPreparePipeline(RHICommandListExecutor& executor, const RHIRayTracingPipelineCreateInfo& info);
+    PipelinePreparationResult TryPreparePipeline(RHICommandListExecutor&                                executor,
+                                                 const RHIGfxPipelineCreateInfo&                        info,
+                                                 const HashMap<uint32_t, RHIShaderSpecializationValue>& constants);
+#endif
 
     const PipelineCacheMetrics& GetPipelineCacheMetrics() const
     {
@@ -106,6 +116,10 @@ private:
                                        const RHIRenderingLayout*   layout,
                                        const Specializations&      constants);
     static PipelineKey MakePipelineKey(const RHIRayTracingPipelineCreateInfo& info);
+    static PipelineKey MakeGraphicsKey(const RHIShader&                                     shader,
+                                       const RHIGfxPipelineStates&                          states,
+                                       const RHIRenderingLayout&                            layout,
+                                       std::span<const RHIShaderCreateInfo::Specialization> sorted);
     template <typename MakeKey, typename Create>
     RHIPipeline* GetOrCreate(RHIShader* shader, bool timed, Request request, MakeKey makeKey, Create create);
     void         RecordPipelineFailure(const PipelineKey& key);
@@ -117,6 +131,16 @@ private:
     using ResidentCache                               = LRUCache<PipelineKey, Entry, PipelineKeyHasher>;
     using FailureCache                                = LRUCache<PipelineKey, PipelineFailure, PipelineKeyHasher>;
 
+    ResidentCache::iterator Publish(PipelineKey&& key, RHIPipeline* pipeline);
+    void                    CollectOnce(ResidentCache::iterator it, const RHIShader& shader);
+
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    using PendingCache = LRUCache<PipelineKey, RHIPipelineTicket, PipelineKeyHasher>;
+    template <class Queue> PipelinePreparationResult Prepare(PipelineKey&& key, const RHIShader& shader, Queue queue);
+    PipelinePreparationResult PollPreparation(PendingCache::iterator pending, PipelineKey&& key, const RHIShader& shader);
+    RHIWaitResult             Resolve(PendingCache::iterator pending, RHIResourcePtr<RHIPipeline>& output, bool wait);
+#endif
+
     DynamicRHI&                       m_rhi;
     RHIDeviceRuntime&                 m_runtime;
     std::function<void(RHIPipeline*)> m_deferDestroy;
@@ -124,6 +148,10 @@ private:
     PipelineCacheMetrics              m_pipelineMetrics;
     ResidentCache                     m_pipelineCache;
     FailureCache                      m_failedPipelines{kFailedPipelineCapacity};
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    // Never evict an unconsumed ticket to admit another request.
+    PendingCache m_pending{32};
+#endif
 
     bool                             m_collecting{false};
     uint64_t                         m_configuration{0};

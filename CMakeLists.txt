@@ -3,6 +3,7 @@ project(ZenRender VERSION 0.2.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+option(ZENRENDER_ENABLE_ASYNC_PIPELINES "Use ZenRHI pipeline creation tickets" OFF)
 option(ZENRENDER_BUILD_TESTS "Build RDG tests" OFF)
 option(ZENRENDER_BUILD_EXAMPLES "Build standalone Vulkan examples" OFF)
 option(ZENRENDER_INSTALL "Install ZenRender and its CMake package" ${PROJECT_IS_TOP_LEVEL})
@@ -45,6 +46,9 @@ target_include_directories(ZenRenderRDG
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE src)
 target_link_libraries(ZenRenderRDG PUBLIC ZenRHI::Core ZenFoundation::Foundation)
+if(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    target_compile_definitions(ZenRenderRDG PUBLIC ZENRENDER_ENABLE_ASYNC_PIPELINES=1)
+endif()
 zen_add_version(ZenRenderRDG ZenRender "${PROJECT_SOURCE_DIR}" "${PROJECT_VERSION}")
 
 if(ZENRENDER_BUILD_TESTS)

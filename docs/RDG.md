@@ -37,6 +37,23 @@ The context shares one bounded graphics, compute and ray tracing cache between e
 
 Enable `SetPipelineWarmupCollection(true, configuration)` with an application-defined fingerprint of compatible settings. Export into a byte vector and save only on `eSuccess`. The database is bounded to 4 MiB. Write a temporary file in the same directory and atomically replace the old file after a successful write. On a later launch, size-check input before reading it and pass the bytes, the current device's candidate shaders and the same fingerprint to `ImportPipelineWarmup`. Match by shader content across devices. Missing shaders and unsupported descriptions can be skipped. Continue cold on invalid, stale or unavailable optional data. A required pipeline failure still fails graph preparation. Keep the backend's opaque native pipeline snapshot in a separate file and supply its seed before device creation.
 
+### Optional asynchronous preparation
+
+The default build uses synchronous creation. Configure ZenRender with `-DZENRENDER_ENABLE_ASYNC_PIPELINES=ON` and a ZenRHI build that provides `RHIPipelineTicket` to enable `RDGContext::TryPreparePipeline`. The API accepts a compute, graphics or ray-tracing creation description. Graphics requests can include the same specialization map used by the live pass.
+
+Call on the render owner before the variant is needed. Threaded execution uses the existing ordered RHI worker. Driver compilation can still delay later submissions on that worker. Inline execution finishes creation during the call. Neither path needs a GPU wait to prepare a pipeline.
+
+| Result | Host action |
+| --- | --- |
+| `ePending` | Poll later with the same shader and description. Repeated requests share one job. |
+| `eReady` | The pipeline is resident. The live graph can reuse it while it remains cached. |
+| `eBusy` | The worker queue or the context's 32 pending slots are full. Poll admitted requests and retry later. |
+| `eFailed` | Inspect `error`. Keep the active shader on a failed reload. A failed optional request allows a fresh live attempt. |
+
+Poll every admitted variant or explicitly invalidate it. A live pass that reaches a pending variant waits only for that CPU job. Use `InvalidateShaderPipelines(shader)` to discard a superseded candidate or retire the old shader after recording has moved to its replacement. It cancels work keyed by that shader's stable ID and defers release of resident pipelines. `InvalidatePipelines()` clears all variants. Commands already recorded keep their own references through submission and GPU completion.
+
+The [compute readback example](../examples/ComputeReadback.cpp) exercises cancellation, preparation and live reuse in both execution modes when the option is enabled.
+
 ## Inspection and migration
 
 Set `RDGSubmitOptions::capture` to a live `RDGDebugSnapshot` for one call. A successful recording publishes a pointer-free snapshot. Its queued flag describes handoff at capture time. Follow each pass's `retainedBy` to an observable root. Inspect version and content records with dependency reasons to distinguish data flow from storage ordering or layout transitions. Group nodes by generation and node ID, with optional instance labels for repeated work.

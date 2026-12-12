@@ -326,6 +326,32 @@ void RDGContext::InvalidatePipelines(RenderGraph* graph)
     }
 }
 
+void RDGContext::InvalidateShaderPipelines(const RHIShader& shader)
+{
+    if (m_pipelines)
+    {
+        m_pipelines->Invalidate(&shader);
+    }
+}
+
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+PipelinePreparationResult RDGContext::TryPreparePipeline(const RHIComputePipelineCreateInfo& info)
+{
+    return m_pipelines ? m_pipelines->TryPreparePipeline(*m_pRHIExecutor, info) : PipelinePreparationResult{};
+}
+
+PipelinePreparationResult RDGContext::TryPreparePipeline(const RHIRayTracingPipelineCreateInfo& info)
+{
+    return m_pipelines ? m_pipelines->TryPreparePipeline(*m_pRHIExecutor, info) : PipelinePreparationResult{};
+}
+
+PipelinePreparationResult RDGContext::TryPreparePipeline(const RHIGfxPipelineCreateInfo&                        info,
+                                                         const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
+{
+    return m_pipelines ? m_pipelines->TryPreparePipeline(*m_pRHIExecutor, info, constants) : PipelinePreparationResult{};
+}
+#endif
+
 bool RDGContext::TimePipelineRequests() const
 {
     const RDGMetricsOptions& options = m_rdgExecutor.GetMetrics().GetOptions();

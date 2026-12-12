@@ -60,6 +60,11 @@ public:
     {
         return m_ticket.IsValid();
     }
+    // Copy to retain the CPU handoff past this result. Poll the context before consuming extractions.
+    const RHISubmissionTicket& Ticket() const
+    {
+        return m_ticket;
+    }
     RDGSubmissionStatus GetStatus() const
     {
         return m_status;
@@ -92,6 +97,10 @@ public:
     {
         return m_registered;
     }
+    bool OwnsResource(const RHIResource& resource) const
+    {
+        return IsValid() && resource.GetRuntime() == &m_pRHIExecutor->GetRuntime();
+    }
     bool AreSubmissionsBlocked() const
     {
         return !m_registered || m_submissionBlocked || m_pRHIExecutor->AreSubmissionsBlocked();
@@ -118,19 +127,29 @@ public:
     bool               IsResourceRetired(const ResourceRetirement& requirement) const;
     void               InvalidateExternalState(const RHIResource* resource);
     void               InvalidatePipelines(RenderGraph* graph = nullptr);
-    RDGMetrics&        GetMetrics()
+    // Retire only this shader generation after the host stops recording its variants.
+    void        InvalidateShaderPipelines(const RHIShader& shader);
+    RDGMetrics& GetMetrics()
     {
         return m_rdgExecutor.GetMetrics();
     }
-    RHIRenderingLayout*         AcquireRenderingLayout();
-    void                        ReleaseRenderingLayout(RHIRenderingLayout* layout);
-    void                        DeferReleaseResource(RHIResource* resource);
-    RHIPipeline*                GetOrCreateGfxPipeline(const RHIGfxPipelineStates&                            states,
-                                                       RHIShader*                                             shader,
-                                                       const RHIRenderingLayout*                              layout,
-                                                       const HashMap<uint32_t, RHIShaderSpecializationValue>& constants = {});
-    RHIPipeline*                GetOrCreateComputePipeline(RHIShader* shader);
-    RHIPipeline*                GetOrCreateRayTracingPipeline(const RHIRayTracingPipelineCreateInfo& info);
+    RHIRenderingLayout* AcquireRenderingLayout();
+    void                ReleaseRenderingLayout(RHIRenderingLayout* layout);
+    void                DeferReleaseResource(RHIResource* resource);
+    RHIPipeline*        GetOrCreateGfxPipeline(const RHIGfxPipelineStates&                            states,
+                                               RHIShader*                                             shader,
+                                               const RHIRenderingLayout*                              layout,
+                                               const HashMap<uint32_t, RHIShaderSpecializationValue>& constants = {});
+    RHIPipeline*        GetOrCreateComputePipeline(RHIShader* shader);
+    RHIPipeline*        GetOrCreateRayTracingPipeline(const RHIRayTracingPipelineCreateInfo& info);
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    // Render owner only. Poll or invalidate pending requests to release their slots.
+    // A live request for the same recipe joins its CPU job and reuses a successful result.
+    PipelinePreparationResult TryPreparePipeline(const RHIComputePipelineCreateInfo& info);
+    PipelinePreparationResult TryPreparePipeline(const RHIRayTracingPipelineCreateInfo& info);
+    PipelinePreparationResult TryPreparePipeline(const RHIGfxPipelineCreateInfo&                        info,
+                                                 const HashMap<uint32_t, RHIShaderSpecializationValue>& constants = {});
+#endif
     const PipelineCacheMetrics& GetPipelineCacheMetrics() const;
     void                        SetPipelineWarmupCollection(bool enabled, uint64_t configuration = 0);
     PipelineWarmupStatus        ExportPipelineWarmup(HeapVector<uint8_t>& bytes) const;

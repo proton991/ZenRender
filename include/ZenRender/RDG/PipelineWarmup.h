@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ZenFoundation/Templates/HeapVector.h"
+#include "ZenRHI/RHIError.h"
 #include <cstdint>
 #include <span>
 
@@ -11,6 +12,22 @@ class RHIShader;
 
 namespace zen::rc
 {
+// Repeat TryPreparePipeline with the same description to poll. Busy means
+// capacity was exhausted before admission. A failed recipe may be retried.
+enum class PipelinePreparationStatus
+{
+    ePending,
+    eReady,
+    eBusy,
+    eFailed
+};
+
+struct [[nodiscard]] PipelinePreparationResult
+{
+    PipelinePreparationStatus status{PipelinePreparationStatus::eFailed};
+    RHIError                  error{};
+};
+
 // On the render owner, enabling collection starts a fresh set for the host's
 // configuration fingerprint. Disabling stops collection and allows later export.
 // Keep the first 256 distinct successful requests with portable shader content
