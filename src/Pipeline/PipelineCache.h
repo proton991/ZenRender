@@ -1,0 +1,132 @@
+#pragma once
+
+#include "ZenRender/RDG/PipelineCacheMetrics.h"
+#include "ZenRender/RDG/PipelineWarmup.h"
+#include "ZenFoundation/Templates/LRUCache.h"
+#include "ZenFoundation/Templates/SmallVector.h"
+#include "ZenRHI/RHIResource.h"
+#include <functional>
+
+namespace zen
+{
+class DynamicRHI;
+}
+
+namespace zen::rc
+{
+// Only the render owner mutates this cache. Eviction and invalidation transfer
+// ownership to the context for retirement. Drain all uses before destruction.
+class PipelineCache
+{
+public:
+    enum class Request
+    {
+        eLive,
+        eWarmup
+    };
+
+    PipelineCache(DynamicRHI& rhi, std::function<void(RHIPipeline*)> deferDestroy);
+    ~PipelineCache();
+
+    PipelineCache(const PipelineCache&)            = delete;
+    PipelineCache& operator=(const PipelineCache&) = delete;
+
+    RHIPipeline* GetOrCreateGfxPipeline(const RHIGfxPipelineStates&                            states,
+                                        RHIShader*                                             shader,
+                                        const RHIRenderingLayout*                              layout,
+                                        const HashMap<uint32_t, RHIShaderSpecializationValue>& constants,
+                                        bool                                                   timed,
+                                        Request                                                request = Request::eLive);
+    RHIPipeline* GetOrCreateComputePipeline(RHIShader* shader, bool timed, Request request = Request::eLive);
+    RHIPipeline* GetOrCreateRayTracingPipeline(const RHIRayTracingPipelineCreateInfo& info,
+                                               bool                                   timed,
+                                               Request                                request = Request::eLive);
+    void         Invalidate();
+
+    const PipelineCacheMetrics& GetPipelineCacheMetrics() const
+    {
+        return m_pipelineMetrics;
+    }
+
+    void SetFrameNumber(uint64_t frameNumber)
+    {
+        m_frameNumber = frameNumber;
+    }
+
+    void                 SetPipelineWarmupCollection(bool enabled, uint64_t configuration = 0);
+    PipelineWarmupStatus ExportPipelineWarmup(HeapVector<uint8_t>& bytes) const;
+    PipelineWarmupResult ImportPipelineWarmup(std::span<const uint8_t>    bytes,
+                                              std::span<RHIShader* const> shaders,
+                                              uint64_t                    configuration = 0);
+
+private:
+    friend struct PipelineCacheTestAccess;
+    using Specializations = HashMap<uint32_t, RHIShaderSpecializationValue>;
+
+    // Keep object identity separate. Only canonical state words are persisted.
+    struct PipelineKey
+    {
+        uint64_t                                                   shaderId;
+        SmallVector<uint32_t, 64 + 20 * MAX_NUM_COLOR_ATTACHMENTS> words;
+        size_t                                                     hash{0};
+
+        explicit PipelineKey(const RHIShader& shader, RHIPipelineType type);
+        void                       AddWord(uint32_t value);
+        void                       Field(const RHIRenderTarget& target);
+        template <typename T> void Field(T value);
+        bool                       operator==(const PipelineKey& other) const
+        {
+            return shaderId == other.shaderId && words.size() == other.words.size()
+                && std::equal(words.begin(), words.end(), other.words.begin());
+        }
+    };
+
+    struct PipelineKeyHasher
+    {
+        size_t operator()(const PipelineKey& key) const
+        {
+            return key.hash;
+        }
+    };
+
+    struct Entry
+    {
+        RHIPipeline* pipeline;
+        bool         collected{false};
+    };
+
+    struct PipelineFailure
+    {
+        uint32_t consecutive{0};
+        uint64_t retryFrame{0};
+    };
+
+    static PipelineKey MakePipelineKey(RHIShader*                  shader,
+                                       const RHIGfxPipelineStates* states,
+                                       const RHIRenderingLayout*   layout,
+                                       const Specializations&      constants);
+    static PipelineKey MakePipelineKey(const RHIRayTracingPipelineCreateInfo& info);
+    template <typename MakeKey, typename Create>
+    RHIPipeline* GetOrCreate(RHIShader* shader, bool timed, Request request, MakeKey makeKey, Create create);
+    void         RecordPipelineFailure(const PipelineKey& key);
+    void         Collect(const PipelineKey& key, const RHIShader& shader);
+
+    static constexpr size_t   kPipelineCacheCapacity  = 256;
+    static constexpr size_t   kFailedPipelineCapacity = 64;
+    static constexpr uint32_t kMaxPipelineRetryShift  = 8;
+    using ResidentCache                               = LRUCache<PipelineKey, Entry, PipelineKeyHasher>;
+    using FailureCache                                = LRUCache<PipelineKey, PipelineFailure, PipelineKeyHasher>;
+
+    DynamicRHI&                       m_rhi;
+    RHIDeviceRuntime&                 m_runtime;
+    std::function<void(RHIPipeline*)> m_deferDestroy;
+    uint64_t                          m_frameNumber{0};
+    PipelineCacheMetrics              m_pipelineMetrics;
+    ResidentCache                     m_pipelineCache;
+    FailureCache                      m_failedPipelines{kFailedPipelineCapacity};
+
+    bool                             m_collecting{false};
+    uint64_t                         m_configuration{0};
+    HeapVector<HeapVector<uint32_t>> m_descriptions;
+};
+} // namespace zen::rc
