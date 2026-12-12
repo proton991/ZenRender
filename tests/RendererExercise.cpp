@@ -122,7 +122,8 @@ public:
             RDGComputePassDesc pass;
             pass.SetShader(m_device.shader.Get());
             pass.SetPassTag(build.Instance());
-            pass.allowCulling = true;
+            pass.instanceLabel = "history";
+            pass.allowCulling  = true;
             pass.BindSampledTexture("texture", m_device.sampler.Get(), source);
             if (history)
             {
@@ -290,6 +291,7 @@ TEST(RendererExercise, TwoViewsKeepSeparateHistoriesAcrossResizeDeclineAndBypass
     ASSERT_EQ(snapshot.passes.size(), 3u);
     EXPECT_EQ(snapshot.passes[0].name, "produce");
     EXPECT_EQ(snapshot.passes[1].name, "temporal");
+    EXPECT_EQ(snapshot.passes[1].instanceLabel, "history");
     EXPECT_EQ(snapshot.passes[2].name, "present");
     EXPECT_TRUE(HasProducerEdge(snapshot, snapshot.passes[0], snapshot.passes[1]));
     EXPECT_TRUE(HasProducerEdge(snapshot, snapshot.passes[1], snapshot.passes[2]));

@@ -7,7 +7,7 @@ namespace zen::rc
 class RenderInput
 {
 public:
-    // Only lvalues. The caller keeps each value alive through Render or Prepare.
+    // Only lvalues. Keep inputs alive through the call and any later recording that borrows them.
     template <class T> static RenderInput Bind(NameID name, T& value)
     {
         return {RenderPort::Host<T>(name), std::addressof(value)};
@@ -43,7 +43,13 @@ public:
     RDGBuffer  Buffer(NameID name) const;
     bool       Output(NameID name, RDGTexture value);
     bool       Output(NameID name, RDGBuffer value);
-    // Requires an explicitly versioned imported write so RDG must keep the producing pass live.
+    // Host intermediates must outlive all consuming steps. Use feature or host storage,
+    // never a local from the producing feature's Build method.
+    template <class T> bool Output(NameID name, T& value)
+    {
+        return WriteHost(RenderInput::Bind(name, value));
+    }
+    // Render/Prepare only. Requires an explicit imported write so RDG keeps the producing pass live.
     bool TrackHistory(RDGResource written);
 
 private:
@@ -51,6 +57,7 @@ private:
     struct Access;
     explicit RenderBuild(Access& access) : m_access(access) {}
     const void* Read(NameID name, std::type_index type) const;
+    bool        WriteHost(const RenderInput& input);
     Access&     m_access;
 };
 
@@ -64,11 +71,15 @@ public:
     Renderer(const Renderer&)            = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    bool               Configure(const RenderPipeline&        pipeline,
-                                 const RenderFeatureRegistry& registry,
-                                 std::span<const NameID>      capabilities = {});
-    bool               AddView(uint64_t view);
-    bool               RemoveView(uint64_t view);
+    bool Configure(const RenderPipeline&        pipeline,
+                   const RenderFeatureRegistry& registry,
+                   std::span<const NameID>      capabilities = {});
+    bool AddView(uint64_t view);
+    bool HasView(uint64_t view) const;
+    bool RemoveView(uint64_t view);
+    // Append passes to an open graph. The host owns submission and history.
+    // Failure invalidates the open graph. Start a fresh build before retrying.
+    bool               Build(RenderGraph& graph, uint64_t view, std::span<const RenderInput> inputs);
     bool               Prepare(uint64_t view, std::span<const RenderInput> inputs);
     RDGSubmission      Render(uint64_t                     view,
                               std::span<const RenderInput> inputs,

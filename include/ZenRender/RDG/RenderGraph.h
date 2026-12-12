@@ -71,6 +71,9 @@ public:
 
     RDGTransferPassCmdRecorder AddTransferPass(NameID passName);
 
+    // The logical texture of a preceding, named color or depth output in this build.
+    RDGTexture GetAttachment(NameID outputTag);
+
     // Set before compilation of a recorded graph submitted for presentation.
     bool RequirePresentationState(RHITexture* texture);
 
@@ -130,6 +133,7 @@ public:
     bool SetOptimizations(bool cullPasses, bool reuseAllocations);
 
 private:
+    friend class Renderer;
     friend class RDGExecutor;
     friend class RDGMetrics;
     friend struct RDGDebugSnapshot;
@@ -139,6 +143,9 @@ private:
     friend class RDGResourceManager;
     friend struct RDGExecutionPlanTestAccess;
 
+    bool BelongsTo(const RDGContext& context) const;
+    bool HasDeclaredWrite(RDGResource resource, size_t firstPass) const;
+    void LabelPasses(size_t firstPass, NameID instance);
     bool Owns(const RHIResource* resource) const;
     bool Fail(RDGErrorCode code, const std::string& message);
 
@@ -167,6 +174,7 @@ private:
 
     void TrimCompiledPassStorage();
 
+    RDGTexture FindAttachment(NameID outputTag) const;
     bool       ResolveProducerOutputs(RDGPassDescBase& desc);
     RHIShader* ValidatePassDescription(const RDGPassDescBase& desc, RHIPipelineType type);
 
@@ -428,13 +436,7 @@ private:
     HeapVector<RDGDependency> m_dependencies;
     RDGSchedule               m_schedule;
 
-    // transient output
-    struct RDGTransientOutput
-    {
-        const RDGResourceManager::Allocation* pResource{nullptr};
-        RDGPassNode*                          pProducerPassNode{nullptr};
-    };
-    HashMap<NameID, RDGTransientOutput> m_transientRTMap;
+    HashMap<NameID, RDGTexture> m_attachments;
 
     HeapVector<RDGAccess> m_accesses;
 

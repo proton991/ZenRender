@@ -8,13 +8,13 @@ namespace
 using detail::FeaturePlan;
 using detail::FindNamed;
 using detail::kUnbound;
-using Slot = std::variant<std::monostate, const void*, RDGTexture, RDGBuffer>;
+using Slot = std::variant<std::monostate, RenderInput, RDGTexture, RDGBuffer>;
 
-bool IsWrittenTarget(RenderGraph& graph, RDGResource resource)
+bool IsWrittenTarget(RenderGraph& graph, RDGResource resource, bool allowAutomatic = false)
 {
     RDGResourceInfo info;
     return graph.GetResourceManager()->GetResourceInfo(resource, info) && info.lifeCycle == RDGResourceLifeCycle::eImported
-        && info.version > 0;
+        && (info.version > 0 || (allowAutomatic && !resource.IsVersioned()));
 }
 
 RDGResource Resource(const Slot& slot)
@@ -43,6 +43,10 @@ bool Matches(RenderGraph& graph, const RenderPort& port, const Slot& slot)
     else if (const RDGBuffer* buffer = std::get_if<RDGBuffer>(&slot))
     {
         valid = port.type == typeid(RDGBuffer) && graph.GetResourceManager()->IsValid(*buffer);
+    }
+    else if (const RenderInput* host = std::get_if<RenderInput>(&slot))
+    {
+        valid = port.type == host->Port().type;
     }
     return valid;
 }
@@ -77,7 +81,7 @@ struct RenderBuild::Access
     const FeaturePlan&       step;
     HeapVector<Slot>&        slots;
     HistoryUpdates&          updates;
-    HeapVector<RDGResource>& historyWrites;
+    HeapVector<RDGResource>* historyWrites;
     RDGResult&               result;
 
     bool Write(NameID name, const Slot& value)
@@ -127,9 +131,9 @@ const void* RenderBuild::Read(NameID name, std::type_index type) const
     if (index != kUnbound && step.type.inputs[index].type == type)
     {
         const Slot& slot = m_access.slots[step.inputs[index]];
-        if (const void* const* host = std::get_if<const void*>(&slot))
+        if (const RenderInput* host = std::get_if<RenderInput>(&slot))
         {
-            value = *host;
+            value = host->Value();
         }
         else if (type == typeid(RDGTexture))
         {
@@ -169,12 +173,20 @@ bool RenderBuild::Output(NameID name, RDGBuffer value)
     return m_access.Write(name, value);
 }
 
+bool RenderBuild::WriteHost(const RenderInput& input)
+{
+    return m_access.Write(input.Port().name, input);
+}
+
 bool RenderBuild::TrackHistory(RDGResource written)
 {
-    const bool valid = m_access.result && Graph().GetResult() && IsWrittenTarget(Graph(), written);
+    const bool valid = Graph().GetResult()
+                    && m_access.result.Check(m_access.historyWrites != nullptr, RDGErrorCode::eLifecycle,
+                                             "TrackHistory requires renderer-owned submission")
+                    && IsWrittenTarget(Graph(), written);
     if (valid)
     {
-        m_access.historyWrites.push_back(written);
+        m_access.historyWrites->push_back(written);
     }
     else if (Graph().GetResult())
     {
@@ -186,7 +198,7 @@ bool RenderBuild::TrackHistory(RDGResource written)
 
 struct Renderer::State
 {
-    explicit State(RDGContext& device) : context(device), graph(device, "Renderer") {}
+    explicit State(RDGContext& device) : context(device) {}
 
     RDGContext&                context;
     detail::RenderPlan         plan;
@@ -194,7 +206,7 @@ struct Renderer::State
     HeapVector<HistoryUpdates> pending;
     HeapVector<Slot>           slots;
     HeapVector<RDGResource>    historyWrites;
-    RenderGraph                graph;
+    UniquePtr<RenderGraph>     standalone;
     RDGResult                  result;
     uint64_t                   frame{0};
     bool                       active{false};
@@ -281,16 +293,18 @@ struct Renderer::State
                                        port.name.CStr());
                     break;
                 }
-                slots[index] = input.Value();
+                slots[index] = input;
             }
         }
         return bool(result);
     }
 
-    bool BuildStep(const FeaturePlan& step, RenderFeature& feature, HistoryUpdates& updates)
+    bool BuildStep(RenderBuild::Access& access, RenderFeature& feature)
     {
-        const void* const* gate    = step.enabledBy != kUnbound ? std::get_if<const void*>(&slots[step.enabledBy]) : nullptr;
-        const bool         enabled = !gate || *static_cast<const bool*>(*gate);
+        RenderGraph&       graph   = access.graph;
+        const FeaturePlan& step    = access.step;
+        const RenderInput* gate    = step.enabledBy != kUnbound ? std::get_if<RenderInput>(&slots[step.enabledBy]) : nullptr;
+        const bool         enabled = !gate || *static_cast<const bool*>(gate->Value());
         if (enabled)
         {
             for (size_t i = 0; i < step.inputs.size(); ++i)
@@ -305,17 +319,24 @@ struct Renderer::State
             }
             if (result)
             {
-                RenderBuild::Access access{graph, step, slots, updates, historyWrites, result};
-                RenderBuild         build(access);
-                const size_t        firstWrite = historyWrites.size();
-                const bool          built      = feature.Build(build);
+                RenderBuild    build(access);
+                const size_t   firstWrite = historyWrites.size();
+                const size_t   firstPass  = graph.m_nodes.size();
+                const uint64_t generation = graph.m_buildGeneration;
+                const bool     built      = feature.Build(build);
                 if (historyWrites.size() != firstWrite)
                 {
-                    updates.features.push_back(&feature);
+                    access.updates.features.push_back(&feature);
                 }
                 if (!graph.GetResult())
                 {
                     result.Fail(graph.GetResult().code, graph.GetResult().message);
+                }
+                else if (result.Check(graph.m_buildGeneration == generation
+                                          && graph.GetExecutionState() == RDGExecutionState::eBuilding,
+                                      RDGErrorCode::eLifecycle, "A feature changed its graph's recording lifetime"))
+                {
+                    graph.LabelPasses(firstPass, step.name);
                 }
                 if (!built)
                 {
@@ -344,7 +365,7 @@ struct Renderer::State
 
     // A later builder may advance the same allocation. Check only after all branches have run,
     // before any result or history update can be handed off to the executor.
-    bool ValidatePersistentWrites()
+    void ValidatePersistentWrites(RenderGraph& graph, size_t firstPass, bool embedded)
     {
         RDGResourceManager& resources = *graph.GetResourceManager();
         for (RDGResource written : historyWrites)
@@ -360,55 +381,72 @@ struct Renderer::State
             for (size_t index : plan.results)
             {
                 const RDGResource written = Resource(slots[index]);
-                if (!result.Check(IsWrittenTarget(graph, written) && resources.IsFinalVersion(written), RDGErrorCode::eVersion,
-                                  "A required result must select the final imported write"))
+                const bool        valid   = IsWrittenTarget(graph, written, embedded)
+                                         && (!written.IsVersioned() || resources.IsFinalVersion(written))
+                                         && (!embedded || graph.HasDeclaredWrite(written, firstPass));
+                if (!result.Check(valid, RDGErrorCode::eVersion, "A required result must select the final imported write"))
                 {
                     break;
                 }
             }
         }
-        return bool(result);
     }
 
-    bool Build(std::span<const RenderInput> inputs, HistoryUpdates& updates)
+    bool Record(RenderGraph& graph, std::span<const RenderInput> inputs, HistoryUpdates& updates, bool embedded)
     {
         LiveView* view = FindView(updates.view);
+        // Hosts own their frame poll. Only poll a second time if this renderer still has standalone handoffs.
+        const bool poll = !embedded || !pending.empty();
         if (result.CheckFormat(view != nullptr, RDGErrorCode::eLifecycle, "Unknown view {}", updates.view)
-            && result.Check(Resolve(false), RDGErrorCode::eSubmission, "RDG submissions are blocked") && Bind(inputs)
-            && graph.Begin())
+            && result.Check(poll ? Resolve(false) : !context.AreSubmissionsBlocked(), RDGErrorCode::eSubmission,
+                            "RDG submissions are blocked")
+            && Bind(inputs))
         {
+            const size_t firstPass = graph.m_nodes.size();
             for (size_t step : plan.order)
             {
-                if (!BuildStep(plan.steps[step], *view->features[step], updates))
+                RenderBuild::Access access{graph, plan.steps[step], slots, updates, embedded ? nullptr : &historyWrites,
+                                           result};
+                if (!BuildStep(access, *view->features[step]))
                 {
                     break;
                 }
             }
-            if (result && ValidatePersistentWrites())
+            if (result)
             {
-                graph.End();
+                ValidatePersistentWrites(graph, firstPass, embedded);
             }
-        }
-        historyWrites.clear();
-        if (!graph.GetResult())
-        {
-            result.Fail(graph.GetResult().code, graph.GetResult().message);
         }
         return bool(result);
     }
 
-    void Finish(HistoryUpdates& updates, const RDGSubmission& submission)
+    bool BuildStandalone(std::span<const RenderInput> inputs, HistoryUpdates& updates)
     {
-        if (!graph.GetResult())
+        if (!standalone)
         {
-            result.Fail(graph.GetResult().code, graph.GetResult().message);
+            standalone = MakeUnique<RenderGraph>(context, "Renderer");
         }
-        // No borrowed host pointer, callback capture or build handle crosses this synchronous API boundary.
+        return standalone->Begin() && Record(*standalone, inputs, updates, false) && standalone->End();
+    }
+
+    void ClearBindings()
+    {
+        // Release borrowed host values and logical handles before returning to the caller.
         for (Slot& slot : slots)
         {
             slot = std::monostate{};
         }
-        graph.Reset();
+        historyWrites.clear();
+    }
+
+    void Finish(HistoryUpdates& updates, const RDGSubmission& submission)
+    {
+        if (!standalone->GetResult())
+        {
+            result.Fail(standalone->GetResult().code, standalone->GetResult().message);
+        }
+        ClearBindings();
+        standalone->Reset();
 
         if (!updates.features.empty())
         {
@@ -497,6 +535,11 @@ bool Renderer::AddView(uint64_t view)
     return added;
 }
 
+bool Renderer::HasView(uint64_t view) const
+{
+    return m_state->FindView(view) != nullptr;
+}
+
 bool Renderer::RemoveView(uint64_t view)
 {
     State& state   = *m_state;
@@ -517,6 +560,36 @@ bool Renderer::RemoveView(uint64_t view)
     return removed;
 }
 
+bool Renderer::Build(RenderGraph& graph, uint64_t view, std::span<const RenderInput> inputs)
+{
+    State&     state = *m_state;
+    bool       built = false;
+    const bool open  = graph.GetExecutionState() == RDGExecutionState::eBuilding;
+    if (State::Operation operation{state})
+    {
+        if (!graph.GetResult())
+        {
+            state.result.Fail(graph.GetResult().code, graph.GetResult().message);
+        }
+        else if (state.result.Check(open && graph.BelongsTo(state.context), RDGErrorCode::eLifecycle,
+                                    "Build requires an open graph from the renderer's context"))
+        {
+            HistoryUpdates updates{view, ++state.frame};
+            built = state.Record(graph, inputs, updates, true);
+            state.ClearBindings();
+        }
+        if (!built && open)
+        {
+            graph.Fail(state.result.code, state.result.message);
+        }
+    }
+    else if (open)
+    {
+        graph.Fail(RDGErrorCode::eLifecycle, "Recursive renderer build");
+    }
+    return built;
+}
+
 bool Renderer::Prepare(uint64_t view, std::span<const RenderInput> inputs)
 {
     State& state    = *m_state;
@@ -524,7 +597,7 @@ bool Renderer::Prepare(uint64_t view, std::span<const RenderInput> inputs)
     if (State::Operation operation{state})
     {
         HistoryUpdates updates{view, ++state.frame};
-        prepared = state.Build(inputs, updates) && state.context.Prepare(state.graph);
+        prepared = state.BuildStandalone(inputs, updates) && state.context.Prepare(*state.standalone);
         state.Finish(updates, {});
     }
     return prepared;
@@ -540,10 +613,10 @@ RDGSubmission Renderer::Render(uint64_t                     view,
     if (State::Operation operation{state})
     {
         HistoryUpdates updates{view, ++state.frame};
-        const bool     built = state.Build(inputs, updates);
+        const bool     built = state.BuildStandalone(inputs, updates);
         if (built)
         {
-            submission = state.context.Submit(state.graph, viewport, options);
+            submission = state.context.Submit(*state.standalone, viewport, options);
         }
         state.Finish(updates, submission);
     }

@@ -100,7 +100,7 @@ struct RenderPipeline
 {
     HeapVector<RenderPort>   inputs;
     HeapVector<RenderStep>   steps;
-    HeapVector<RenderSource> results; // Explicitly versioned writes into host-owned targets.
+    HeapVector<RenderSource> results; // Imported writes. Standalone Render/Prepare require explicit versions.
     HeapVector<NameID>       capabilities;
 };
 } // namespace zen::rc

@@ -71,6 +71,68 @@ TEST(RDGPassCmdEncoder, NullCommandListReportsLifecycleErrorWithoutRecording)
     EXPECT_EQ(encoder.GetResult().code, RDGErrorCode::eLifecycle);
 }
 
+TEST(RenderGraph, NamedAttachmentsPreserveBuildAndVersionIdentity)
+{
+    GraphDevice         device;
+    RHIShaderCreateInfo info;
+    info.spirv = MakeRefCountPtr<RHIShaderGroupSPIRV>();
+    const uint8_t module[]{1, 2, 3, 4};
+    info.spirv->AppendStageSPIRV(RHIShaderStage::eVertex, module);
+    info.spirv->AppendStageSPIRV(RHIShaderStage::eFragment, module);
+    const RHIResourcePtr<RHIShader> shader = RHIResourcePtr<RHIShader>::Adopt(device.executor.CreateShader(info));
+    RenderGraph                     graph(device.context, "Attachments");
+    ASSERT_TRUE(graph.Begin());
+    RDGGraphicsPassDesc pass;
+    pass.SetShader(shader.Get());
+    pass.SetPassTag("Geometry");
+    pass.SetRenderArea(0, 0, 8, 8);
+    pass.AddColorOutput(DataFormat::eR8G8B8A8UNORM, 8, 8, "Albedo");
+    pass.AddDepthStencilOutput(DataFormat::eD32SFloat, 8, 8, "Depth");
+    graph.AddGraphicsPass(std::move(pass)).RecordPassCommands([](RDGPassCmdEncoder& encoder) { encoder.Draw(3, 1); });
+    RDGExtractedTexture color = graph.GetResourceManager()->QueueTextureExtraction(graph.GetAttachment("Albedo"));
+    RDGExtractedTexture depth = graph.GetResourceManager()->QueueTextureExtraction(graph.GetAttachment("Depth"));
+    ASSERT_TRUE(graph.End()) << graph.GetResult().message;
+    ASSERT_TRUE(device.context.WaitForCompletion(device.context.Submit(graph))) << graph.GetResult().message;
+    ASSERT_TRUE(color && depth);
+    EXPECT_EQ(color.Get()->GetFormat(), DataFormat::eR8G8B8A8UNORM);
+    EXPECT_EQ(depth.Get()->GetFormat(), DataFormat::eD32SFloat);
+
+    ASSERT_TRUE(graph.Begin());
+    EXPECT_FALSE(graph.GetAttachment("Albedo"));
+    EXPECT_EQ(graph.GetResult().code, RDGErrorCode::eBinding);
+
+    // Consecutive raw writes to one imported attachment share its logical handle.
+    ASSERT_TRUE(graph.Begin());
+    RDGGraphicsPassDesc overlay;
+    overlay.SetShader(shader.Get());
+    overlay.SetRenderArea(0, 0, 8, 8);
+    overlay.AddColorOutput(color.Get());
+    overlay.colorOutputs[0].tag = "Shared";
+    overlay.SetPassTag("Scene");
+    graph.AddGraphicsPass(overlay);
+    const RDGTexture imported = graph.GetAttachment("Shared");
+    overlay.SetPassTag("Overlay");
+    graph.AddGraphicsPass(std::move(overlay));
+    ASSERT_TRUE(graph.GetResult()) << graph.GetResult().message;
+    EXPECT_EQ(graph.GetAttachment("Shared"), imported);
+    ASSERT_TRUE(graph.End());
+
+    ASSERT_TRUE(graph.Begin());
+    RDGResourceManager& resources = *graph.GetResourceManager();
+    const RDGTexture    written   = resources.CreateVersion(resources.ImportTexture(color.Get()));
+    RDGGraphicsPassDesc versioned;
+    versioned.SetShader(shader.Get());
+    versioned.SetRenderArea(0, 0, 8, 8);
+    versioned.SetPassTag("Explicit");
+    versioned.AddColorOutput(written);
+    versioned.colorOutputs[0].tag = "Shared";
+    graph.AddGraphicsPass(std::move(versioned));
+    EXPECT_EQ(graph.GetAttachment("Shared"), written);
+    graph.AddTransferPass("Automatic").ClearTexture(color.Get(), {});
+    EXPECT_FALSE(graph.End());
+    EXPECT_EQ(graph.GetResult().code, RDGErrorCode::eVersion);
+}
+
 TEST(RDGContext, ImportedCopyKeepsAnOtherwiseDeadWriterAndReusesTheWarmPipeline)
 {
     GraphDevice               device;

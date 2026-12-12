@@ -1366,13 +1366,11 @@ bool RDGExecutor::CompileGraph(RenderGraph* graph)
 
 bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
 {
-    bool valid =
-        graph->Check(graph->m_executionState == RDGExecutionState::eRecorded
-                         || graph->m_executionState == RDGExecutionState::eCompiled,
-                     RDGErrorCode::eLifecycle, "RenderGraph must be ended before compilation")
-        && graph->Check(m_context != nullptr && graph->m_rhi == &m_context->GetRHI()
-                            && (graph->m_context == nullptr || graph->m_context == m_context),
-                        RDGErrorCode::eLifecycle, "Graph execution requires its original RDGContext for resource retirement");
+    bool valid                 = graph->Check(graph->m_executionState == RDGExecutionState::eRecorded
+                                                  || graph->m_executionState == RDGExecutionState::eCompiled,
+                                              RDGErrorCode::eLifecycle, "RenderGraph must be ended before compilation")
+                              && graph->Check(m_context != nullptr && graph->BelongsTo(*m_context), RDGErrorCode::eLifecycle,
+                                              "Graph execution requires its original RDGContext for resource retirement");
 
     const bool alreadyCompiled = graph->m_executionState == RDGExecutionState::eCompiled;
 
@@ -2117,6 +2115,49 @@ bool RenderGraph::ValidateTextureRange(const RDGResourceManager::Allocation* res
     return result;
 }
 
+bool RenderGraph::BelongsTo(const RDGContext& context) const
+{
+    return m_rhi == &context.GetRHI() && (m_context == nullptr || m_context == &context);
+}
+
+void RenderGraph::LabelPasses(size_t firstPass, NameID instance)
+{
+    for (size_t i = firstPass; i < m_nodes.size(); ++i)
+    {
+        RDGPassNode& pass = *static_cast<RDGPassNode*>(m_nodes[i]);
+        if (pass.instanceLabel.IsNone())
+        {
+            pass.instanceLabel = instance;
+        }
+    }
+}
+
+// Before End(), automatic bindings still refer to allocations. A prior host pass
+// cannot satisfy a nested builder's result, even when both use the same attachment.
+bool RenderGraph::HasDeclaredWrite(RDGResource resource, size_t firstPass) const
+{
+    bool written = false;
+    for (size_t i = m_nodes.size(); i > firstPass && !written; --i)
+    {
+        const RDGPassNode& pass = *static_cast<const RDGPassNode*>(m_nodes[i - 1]);
+        if (resource.IsVersioned())
+        {
+            written = std::any_of(
+                pass.versionAccesses.begin(), pass.versionAccesses.end(),
+                [resource](const RDGVersionAccess& access) { return access.writes && access.version == resource.m_version; });
+        }
+        else
+        {
+            written =
+                std::any_of(pass.pendingAccesses.begin(), pass.pendingAccesses.end(), [resource](const RDGAccess& access) {
+                    return !access.explicitVersion && access.accessMode == RHIAccessMode::eReadWrite
+                        && uint32_t(access.resourceId) == resource.m_index;
+                });
+        }
+    }
+    return written;
+}
+
 bool RenderGraph::Owns(const RHIResource* resource) const
 {
     // Default views may be created while the texture factory is still binding its runtime.
@@ -2449,6 +2490,26 @@ struct RenderGraph::PassBindingValidator
     }
 };
 
+RDGTexture RenderGraph::FindAttachment(NameID outputTag) const
+{
+    const auto found = m_attachments.find(outputTag);
+    return found != m_attachments.end() ? found->second : RDGTexture{};
+}
+
+RDGTexture RenderGraph::GetAttachment(NameID outputTag)
+{
+    RDGTexture texture;
+    if (Check(m_executionState == RDGExecutionState::eBuilding, RDGErrorCode::eLifecycle, "GetAttachment requires Begin"))
+    {
+        texture = FindAttachment(outputTag);
+        if (!texture)
+        {
+            Fail(RDGErrorCode::eBinding, fmt::format("No preceding producer for '{}'", outputTag.CStr()));
+        }
+    }
+    return texture;
+}
+
 // Resolve legacy names once at declaration. Compilation, replay and scheduling
 // consume the same build-scoped handles as callers that bind resources directly.
 bool RenderGraph::ResolveProducerOutputs(RDGPassDescBase& desc)
@@ -2458,17 +2519,17 @@ bool RenderGraph::ResolveProducerOutputs(RDGPassDescBase& desc)
     {
         if (binding.producerOutputTag != NameID{})
         {
-            const auto found = m_transientRTMap.find(binding.producerOutputTag);
-            valid            = CheckPass(binding.resources.count == 1 && binding.resources.offset < desc.resourceStorage.size()
-                                             && found != m_transientRTMap.end(),
-                                         RDGErrorCode::eBinding, desc.passTag, "No preceding producer for '{}'",
-                                         binding.producerOutputTag.CStr());
-            if (!valid)
+            const RDGTexture texture = FindAttachment(binding.producerOutputTag);
+            if (!texture || binding.resources.count != 1 || binding.resources.offset >= desc.resourceStorage.size())
             {
+                valid = CheckPass(false, RDGErrorCode::eBinding, desc.passTag, "No preceding producer for '{}'",
+                                  binding.producerOutputTag.CStr());
                 break;
             }
-            desc.resourceStorage[binding.resources.offset].resource = m_resourceManager.MakeResource(found->second.pResource);
-            binding.producerOutputTag                               = {};
+            // Legacy tag bindings select automatically. Only a handle can request an explicit version.
+            desc.resourceStorage[binding.resources.offset].resource =
+                m_resourceManager.MakeResource(m_resourceManager.Resolve(texture));
+            binding.producerOutputTag = {};
         }
     }
     return valid;
@@ -2690,14 +2751,12 @@ template <typename Output> bool RenderGraph::ValidateAttachment(const RDGGraphic
 
                     if (valid)
                     {
-                        const std::unordered_map<NameID, RenderGraph::RDGTransientOutput>::iterator existing =
-                            m_transientRTMap.find(out.tag);
+                        const RDGTexture                      existing = FindAttachment(out.tag);
+                        const RDGResourceManager::Allocation* prior = existing ? m_resourceManager.Resolve(existing) : nullptr;
 
                         // Repeated writes to the same imported attachment keep ordered-mutation semantics.
                         valid =
-                            CheckPass(existing == m_transientRTMap.end()
-                                          || (out.pTexture != nullptr && existing->second.pResource->imported
-                                              && existing->second.pResource->pTexture == out.pTexture),
+                            CheckPass(!prior || (out.pTexture != nullptr && prior->imported && prior->pTexture == out.pTexture),
                                       RDGErrorCode::eDuplicateTag, desc.passTag, "Duplicate output tag '{}'", out.tag.CStr());
                     }
                 }
@@ -2902,7 +2961,7 @@ RDGShaderPassCmdRecorder RenderGraph::AddGraphicsPass(RDGGraphicsPassDesc desc)
                 {
                     if (!output.tag.IsNone())
                     {
-                        m_transientRTMap[output.tag] = {allocation, node};
+                        m_attachments[output.tag] = output.texture;
                     }
 
                     valid = DeclareTextureAccessForPass(node, allocation, RHITextureUsage::eColorAttachment,
@@ -2961,7 +3020,7 @@ RDGShaderPassCmdRecorder RenderGraph::AddGraphicsPass(RDGGraphicsPassDesc desc)
                     {
                         if (!output.tag.IsNone())
                         {
-                            m_transientRTMap[output.tag] = {allocation, node};
+                            m_attachments[output.tag] = output.texture;
                         }
 
                         valid =
@@ -6125,7 +6184,7 @@ void RenderGraph::ResetBuildState()
 
         m_finalContents.clear();
 
-        m_transientRTMap.clear();
+        m_attachments.clear();
 
         m_inDegrees.clear();
 

@@ -38,11 +38,6 @@ bool ValidHostPort(const RenderPort& port)
     return ValidPort(port) && !Resource(port);
 }
 
-bool ValidOutputPort(const RenderPort& port)
-{
-    return ValidPort(port) && Resource(port);
-}
-
 bool Supports(const HeapVector<NameID>& required, std::span<const NameID> available, std::string& error)
 {
     for (NameID name : required)
@@ -211,7 +206,7 @@ bool RenderFeatureRegistry::Register(RenderFeatureType type)
     const bool valid = !type.name.IsNone() && type.create && !Find(type.name) && UniqueNames(type.inputs)
                     && UniqueNames(type.outputs) && UniqueNames(type.defaults)
                     && std::all_of(type.inputs.begin(), type.inputs.end(), ValidPort)
-                    && std::all_of(type.outputs.begin(), type.outputs.end(), ValidOutputPort);
+                    && std::all_of(type.outputs.begin(), type.outputs.end(), ValidPort);
     if (valid)
     {
         m_types.push_back(std::move(type));

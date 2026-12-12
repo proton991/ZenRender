@@ -1,4 +1,5 @@
 #include "ZenRender/Renderer/Renderer.h"
+#include "ZenRender/RDG/RDGDebugSnapshot.h"
 #include "ZenRHI/TestSupport/FakeRHI.h"
 #include <gtest/gtest.h>
 
@@ -80,6 +81,7 @@ struct CopyRequest
     bool       omitWriter{false};
     bool       staleOutput{false};
     bool       trackFirst{true};
+    bool       automatic{false};
 };
 
 class CopyFeature final : public RenderFeature
@@ -104,13 +106,10 @@ public:
             const RDGBuffer     previous  = m_overwrite
                                               ? build.Buffer("Previous")
                                               : resources.ImportBuffer(request->destination, RDGImportContents::eUndefined);
-            m_last                        = resources.CreateVersion(previous);
+            m_last                        = request->automatic ? previous : resources.CreateVersion(previous);
             if (!request->omitWriter)
             {
-                build.Graph()
-                    .AddTransferPass("Copy")
-                    .SetInstanceLabel(build.Instance())
-                    .CopyBuffer(source, m_last, {0, 0, m_bytes});
+                build.Graph().AddTransferPass("Copy").CopyBuffer(source, m_last, {0, 0, m_bytes});
             }
             valid = ((!m_overwrite && !request->trackFirst) || build.TrackHistory(m_last)) && build.Output("Copy", m_last);
         }
@@ -175,10 +174,97 @@ TEST(RenderPipeline, BindingAndProducerFailuresDoNotSubmitOrPublishHistory)
     EXPECT_EQ(device.rhi->submissionAttempts, 1u);
     ASSERT_EQ(events.size(), 2u);
     EXPECT_EQ(events[1], RenderEvent::eAccepted);
+    RenderGraph graph(device.context, "Host");
+    ASSERT_TRUE(graph.Begin());
+    request.staleOutput = false;
+    EXPECT_FALSE(device.renderer.Build(graph, 17, inputs)); // Only the submission owner can track history.
+    EXPECT_EQ(graph.GetResult().code, RDGErrorCode::eLifecycle);
+    EXPECT_FALSE(graph.End());
+    EXPECT_FALSE(device.context.Submit(graph).IsSubmitted());
+    EXPECT_EQ(events.size(), 2u);
+    request.trackFirst = false;
+    ASSERT_TRUE(graph.Begin());
+    ASSERT_TRUE(device.renderer.Build(graph, 17, inputs)) << device.renderer.GetError();
+    ASSERT_TRUE(graph.End());
+    ASSERT_TRUE(device.context.Prepare(graph));
     ASSERT_TRUE(device.renderer.RemoveView(17));
     ASSERT_TRUE(device.renderer.AddView(17));
-    request.staleOutput = false;
+    request.trackFirst = true;
     EXPECT_TRUE(device.renderer.Render(17, inputs).IsSubmitted()) << device.renderer.GetError();
+}
+
+class SelectCopy final : public RenderFeature
+{
+public:
+    bool Build(RenderBuild& build) override
+    {
+        const CopyRequest* request = build.Input<CopyRequest>("Request");
+        bool               valid   = request != nullptr;
+        if (valid)
+        {
+            m_selected            = *request;
+            m_selected.trackFirst = false;
+            m_selected.automatic  = true;
+            valid                 = build.Output("Selected", m_selected);
+        }
+        return valid;
+    }
+
+private:
+    CopyRequest m_selected{};
+};
+
+TEST(RenderPipeline, HostGraphRequiresANewWriterAndKeepsSurroundingPasses)
+{
+    HeapVector<RenderEvent> events;
+    RendererDevice          device;
+    RenderFeatureRegistry   registry;
+    ASSERT_TRUE(registry.Register(CopyType(events, false)));
+    ASSERT_TRUE(registry.Register({"Select",
+                                   {RenderPort::Host<CopyRequest>("Request")},
+                                   {RenderPort::Host<CopyRequest>("Selected")},
+                                   {},
+                                   {},
+                                   [](std::span<const RenderParameter>) { return MakeUnique<SelectCopy>(); }}));
+    RenderPipeline pipeline;
+    pipeline.inputs  = {RenderPort::Host<CopyRequest>("Buffers")};
+    pipeline.steps   = {{"Save", "Transfer", {{"Request", {"Setup", "Selected"}}}, {{"Bytes", 64u}}},
+                        {"Setup", "Select", {{"Request", {{}, "Buffers"}}}}};
+    pipeline.results = {{"Setup", "Selected"}};
+    EXPECT_FALSE(device.renderer.Configure(pipeline, registry)); // A borrowed value cannot be a frame result.
+    pipeline.results = {{"Save", "Copy"}};
+    ASSERT_TRUE(device.renderer.Configure(pipeline, registry)) << device.renderer.GetError();
+    ASSERT_TRUE(device.renderer.AddView(17));
+    RHIResourcePtr<RHIBuffer> source      = device.Buffer(RHIBufferUsageFlagBits::eTransferSrcBuffer);
+    RHIResourcePtr<RHIBuffer> destination = device.Buffer(RHIBufferUsageFlagBits::eTransferDstBuffer);
+    CopyRequest               request{source.Get(), destination.Get(), true};
+    const RenderInput         inputs[]{RenderInput::Bind("Buffers", request)};
+    RenderGraph               graph(device.context, "Host");
+    EXPECT_FALSE(device.renderer.Build(graph, 17, inputs)); // No open recording.
+    ASSERT_TRUE(graph.Begin());
+    graph.AddTransferPass("Before").CopyBuffer(source.Get(), destination.Get(), {0, 0, 64});
+    EXPECT_FALSE(device.renderer.Build(graph, 17, inputs));
+    EXPECT_EQ(graph.GetResult().code, RDGErrorCode::eVersion);
+    EXPECT_FALSE(graph.End());
+
+    request.omitWriter = false;
+    EXPECT_FALSE(device.renderer.Prepare(17, inputs)); // Standalone builds still require explicit versions.
+    ASSERT_TRUE(graph.Begin());
+    graph.AddTransferPass("Before").CopyBuffer(source.Get(), destination.Get(), {0, 0, 64});
+    ASSERT_TRUE(device.renderer.Build(graph, 17, inputs)) << device.renderer.GetError();
+    graph.AddTransferPass("After").CopyBuffer(source.Get(), destination.Get(), {0, 64, 64});
+    ASSERT_TRUE(graph.End());
+    ASSERT_TRUE(device.context.Prepare(graph)) << graph.GetResult().message;
+    EXPECT_EQ(device.rhi->submissionAttempts, 0u);
+    RDGDebugSnapshot snapshot;
+    ASSERT_TRUE(device.context.WaitForCompletion(device.context.Submit(graph, nullptr, {.capture = &snapshot})))
+        << graph.GetResult().message;
+    EXPECT_EQ(device.rhi->submissionAttempts, 1u);
+    ASSERT_EQ(snapshot.passes.size(), 3u);
+    EXPECT_TRUE(snapshot.passes.front().instanceLabel.empty());
+    EXPECT_EQ(snapshot.passes[1].instanceLabel, "Save");
+    EXPECT_TRUE(snapshot.passes.back().instanceLabel.empty());
+    EXPECT_TRUE(events.empty());
 }
 
 TEST(RenderPipeline, DownstreamOverwriteInvalidatesEarlierHistoryAndRequiredResult)

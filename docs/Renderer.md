@@ -25,7 +25,7 @@ Call `renderer.Configure(pipeline, registry, availableCapabilities)` with the ca
 
 ## Frame construction
 
-Call `renderer.AddView(stableViewId)` once per view. One renderer keeps separate feature objects for each view, even when the same type appears multiple times in one definition.
+Call `renderer.AddView(stableViewId)` once per view. Use `renderer.HasView(stableViewId)` if views appear on demand. One renderer keeps separate feature objects for each view, even when the same type appears multiple times in one definition.
 
 ```cpp
 const RenderInput inputs[]{RenderInput::Bind("target", target),
@@ -35,7 +35,21 @@ const RDGSubmission submitted = renderer.Render(stableViewId, inputs, viewport, 
 
 The host owns frame boundaries, the viewport and its RHI executor. Bind lvalues of exactly the declared types. The renderer borrows them through the call, including any spans nested inside them. The host must keep underlying GPU resources valid for their uses as described in the RDG guide. Pass a null viewport for offscreen rendering.
 
-Inside `Build`, read host data with `Input<T>`, retrieve resources with `Texture` or `Buffer`, add passes to `Graph()` and publish logical handles with `Output`. Use `Instance()` as the optional pass instance label. Nested builders use this same graph. The renderer alone begins, closes, submits and resets it. Every required result must be the final explicit write version of an imported resource. This gives RDG a persistent destination and retains its producer. Intermediate resources may be transient and RDG can still cull unused work.
+Inside a feature's `Build`, read host data with `Input<T>`, retrieve resources with `Texture` or `Buffer`, add passes to `Graph()` and publish logical handles with `Output`. A pass inherits the feature's `Instance()` label unless it already has one. For a color or depth attachment created by a preceding graphics pass, `Graph().GetAttachment(outputTag)` returns its logical texture. An unknown tag fails the graph.
+
+To share a typed bundle between steps, declare a `RenderPort::Host<T>` on both sides of the connection. Publish it with `build.Output(name, value)` and read it with `build.Input<T>(name)`. The value is borrowed through the last consuming step. Store it in a feature member or in host storage that survives the build. A local variable in the producer expires too soon. Only texture and buffer ports can supply required results.
+
+With `Render` or `Prepare`, the renderer begins, closes and resets its own graph. Only `Render` submits. Every required result must be the final explicit write version of an imported resource. This gives RDG a persistent destination and retains its producer. Intermediate resources may be transient and RDG can still cull unused work.
+
+## Adding features to a host graph
+
+Use `renderer.Build(graph, stableViewId, inputs)` between `graph.Begin()` and `graph.End()` on the same RDG context. The host may add passes before and after the call. It owns preparation, submission, polling, history updates and reset. A renderer used only this way allocates no standalone graph. The [host graph test](../tests/RendererTests.cpp) shows preparation and a single submission.
+
+Each required result must have a writer among the passes added by this call. The host graph also accepts imported handles with automatic version selection so features can share a target with existing passes that bind its RHI pointer. Explicit handles must select the final version at the end of the call. An earlier host write alone cannot satisfy a result.
+
+Check the return value before continuing. A failed build invalidates the open graph. Inspect `renderer.GetError()` and start a fresh recording before retrying. Calling `TrackHistory` fails this mode because the renderer never sees the host's submission outcome. Discard staged host updates on preparation or cancellation and confirm queued updates in submission order.
+
+The renderer releases its port bindings when `Build` returns. Copy logical handles into pass callbacks by value. Keep any data borrowed by a callback, including feature members, scene views and nested spans, alive and unchanged through the host's last recording of that graph.
 
 ## History and handoff
 
