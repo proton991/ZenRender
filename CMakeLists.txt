@@ -4,6 +4,8 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(ZENRENDER_BUILD_RENDERER "Build the renderer and pipeline definitions" OFF)
+option(ZENRENDER_BUILD_RENDERCORE "Build the standard scene and GI passes (requires GLM and Runtime)" OFF)
+option(ZENRENDER_BUILD_RUNTIME "Build frame, upload and presentation services" OFF)
 option(ZENRENDER_BUILD_SCENE "Expose scene input types" OFF)
 option(ZENRENDER_BUILD_FEATURES "Build reusable render features and the renderer" OFF)
 option(ZENRENDER_ENABLE_ASYNC_PIPELINES "Use ZenRHI pipeline creation tickets" OFF)
@@ -37,61 +39,100 @@ if(NOT foundation_abi STREQUAL ZENRENDER_RELEASE)
 endif()
 
 add_library(ZenRenderRDG STATIC
-    src/RDG/RenderGraph.cpp
-    src/RDG/RDGPassCompiler.cpp
-    src/RDG/RDGContext.cpp
-    src/RDG/RenderSubmissionHistory.cpp
-    src/RDG/RDGResourceManager.cpp
-    src/RDG/RDGMetrics.cpp
-    src/RDG/RDGDebugSnapshot.cpp
-    src/Pipeline/PipelineCache.cpp
-    src/Pipeline/PipelineWarmup.cpp)
+    Source/RDG/RenderGraph.cpp
+    Source/RDG/RDGPassCompiler.cpp
+    Source/RDG/RDGContext.cpp
+    Source/RDG/RenderSubmissionHistory.cpp
+    Source/RDG/RDGResourceManager.cpp
+    Source/RDG/RDGMetrics.cpp
+    Source/RDG/RDGDebugSnapshot.cpp
+    Source/Pipeline/PipelineCache.cpp
+    Source/Pipeline/PipelineWarmup.cpp)
 add_library(ZenRender::RDG ALIAS ZenRenderRDG)
 set_target_properties(ZenRenderRDG PROPERTIES EXPORT_NAME RDG)
 target_compile_features(ZenRenderRDG PUBLIC cxx_std_20)
 target_include_directories(ZenRenderRDG
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    PRIVATE src)
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE Source)
 target_link_libraries(ZenRenderRDG PUBLIC ZenRHI::Core ZenFoundation::Foundation)
 if(ZENRENDER_ENABLE_ASYNC_PIPELINES)
     target_compile_definitions(ZenRenderRDG PUBLIC ZENRENDER_ENABLE_ASYNC_PIPELINES=1)
 endif()
 zen_add_version(ZenRenderRDG ZenRender "${PROJECT_SOURCE_DIR}" "${PROJECT_VERSION}")
 
-if(ZENRENDER_BUILD_RENDERER OR ZENRENDER_BUILD_FEATURES)
-    add_subdirectory(src/Renderer)
+if(ZENRENDER_BUILD_RENDERCORE)
+    set(ZENRENDER_BUILD_RUNTIME ON)
+    set(ZenRender_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Include")
+    set(ZenRender_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Shaders")
+    include(CMake/ZenRenderShaders.cmake)
+    if(NOT PROJECT_IS_TOP_LEVEL)
+        set(ZenRender_INCLUDE_DIR "${ZenRender_INCLUDE_DIR}" PARENT_SCOPE)
+        set(ZenRender_SHADER_DIR "${ZenRender_SHADER_DIR}" PARENT_SCOPE)
+    endif()
+endif()
+if(ZENRENDER_BUILD_RENDERER OR ZENRENDER_BUILD_FEATURES OR ZENRENDER_BUILD_RUNTIME)
+    add_subdirectory(Source/Renderer)
+endif()
+if(ZENRENDER_BUILD_RUNTIME)
+    add_subdirectory(Source/Runtime)
+endif()
+if(ZENRENDER_BUILD_RENDERCORE)
+    include(CMake/ZenRenderSceneRenderer.cmake)
 endif()
 if(ZENRENDER_BUILD_SCENE)
-    add_subdirectory(src/Scene)
+    add_subdirectory(Source/Scene)
 endif()
 if(ZENRENDER_BUILD_FEATURES)
-    add_subdirectory(src/Features)
+    add_subdirectory(Source/Features)
 endif()
 
 if(ZENRENDER_BUILD_TESTS)
     enable_testing()
-    add_subdirectory(tests)
+    add_subdirectory(Tests)
 endif()
 if(ZENRENDER_BUILD_EXAMPLES)
-    add_subdirectory(examples)
+    add_subdirectory(Example)
 endif()
 
 if(ZENRENDER_INSTALL)
     set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/ZenRender")
-    foreach(module IN ITEMS RDG Renderer Scene Features)
+    if(ZENRENDER_BUILD_RENDERCORE)
+        install(DIRECTORY Shaders/ DESTINATION share/ZenRender/shaders)
+        install(FILES CMake/ZenRenderShaders.cmake DESTINATION "${package_dir}")
+    endif()
+    foreach(module IN ITEMS RDG Renderer Runtime Scene Features RenderCore)
         if(TARGET ZenRender${module})
             install(TARGETS ZenRender${module} EXPORT ZenRenderTargets)
-            install(DIRECTORY include/ZenRender/${module} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ZenRender"
-                PATTERN "DrawScene.h" EXCLUDE)
         endif()
     endforeach()
-    if(ZENRENDER_BUILD_FEATURES AND ZENRENDER_BUILD_SCENE)
-        install(FILES include/ZenRender/Features/DrawScene.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ZenRender/Features")
+
+    set(headers "${CMAKE_INSTALL_INCLUDEDIR}/ZenRender")
+    install(DIRECTORY Include/ZenRender/RDG Include/ZenRender/Pipeline DESTINATION "${headers}"
+        PATTERN "TestSupport" EXCLUDE)
+    install(DIRECTORY Include/ZenRender/RDG/TestSupport DESTINATION "${headers}/RDG" COMPONENT TestSupport)
+    if(TARGET ZenRenderRuntime)
+        install(DIRECTORY Include/ZenRender/Runtime DESTINATION "${headers}")
     endif()
-    install(DIRECTORY include/ZenRender/TestSupport DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ZenRender" COMPONENT TestSupport)
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/ZenRender/Version.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ZenRender")
+    # The desktop passes share folders with the independently selectable lightweight components.
+    if(TARGET ZenRenderRenderCore)
+        install(DIRECTORY Include/ZenRender/Renderer Include/ZenRender/Scene Include/ZenRender/Features
+            DESTINATION "${headers}" PATTERN "SceneView.h" EXCLUDE PATTERN "CopyTexture.h" EXCLUDE PATTERN "DrawScene.h" EXCLUDE)
+    elseif(TARGET ZenRenderRenderer)
+        install(FILES Include/ZenRender/Renderer/RenderPipeline.h Include/ZenRender/Renderer/Renderer.h
+            Include/ZenRender/Renderer/ReloadableShader.h DESTINATION "${headers}/Renderer")
+    endif()
+    if(TARGET ZenRenderScene)
+        install(FILES Include/ZenRender/Scene/SceneView.h DESTINATION "${headers}/Scene")
+    endif()
+    if(TARGET ZenRenderFeatures)
+        install(FILES Include/ZenRender/Features/CopyTexture.h DESTINATION "${headers}/Features")
+        if(TARGET ZenRenderScene)
+            install(FILES Include/ZenRender/Features/DrawScene.h DESTINATION "${headers}/Features")
+        endif()
+    endif()
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/ZenRender/Version.h" DESTINATION "${headers}")
     install(EXPORT ZenRenderTargets NAMESPACE ZenRender:: DESTINATION "${package_dir}")
-    configure_package_config_file(cmake/ZenRenderConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/ZenRenderConfig.cmake"
+    configure_package_config_file(CMake/ZenRenderConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/ZenRenderConfig.cmake"
         INSTALL_DESTINATION "${package_dir}" PATH_VARS CMAKE_INSTALL_INCLUDEDIR)
     write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/ZenRenderConfigVersion.cmake" COMPATIBILITY SameMinorVersion)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ZenRenderConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/ZenRenderConfigVersion.cmake"
