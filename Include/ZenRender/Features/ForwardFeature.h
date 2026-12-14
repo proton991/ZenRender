@@ -19,6 +19,9 @@ struct ForwardFeature final : RenderFeature
 {
     static RenderFeatureType Type();
     bool                     Build(RenderBuild& build) override;
+#if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
+    static PipelinePreparationResult TryPrepareTransparency(RDGContext& context, RHIShader* shader, bool writeDepth);
+#endif
 
     static ForwardColor Draw(RenderGraph&              graph,
                              DeferredLightingRenderer& state,

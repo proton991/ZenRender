@@ -16,7 +16,8 @@ struct LightingPath
     bool            capture{false};
 };
 
-RDGTextureDesc ForwardColorDescription(const RenderView& view, NameID name);
+inline constexpr DataFormat kForwardColorFormat = DataFormat::eR16G16B16A16SFloat;
+RDGTextureDesc              ForwardColorDescription(const RenderView& view, NameID name);
 
 struct LightingFeature final : RenderFeature
 {

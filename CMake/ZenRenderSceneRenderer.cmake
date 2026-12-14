@@ -42,6 +42,7 @@ add_library(ZenRenderRenderCore STATIC
     Source/Renderer/RendererServerSettings.cpp
     Source/Renderer/ScenePipeline.cpp
     Source/Renderer/ShaderPrograms.cpp
+    Source/Renderer/ScenePipelineWarmup.cpp
     Source/Scene/DistanceFieldScene.cpp
     Source/Scene/RenderObject.cpp
     Source/Scene/SceneLighting.cpp

@@ -151,7 +151,7 @@ RDGTextureDesc ForwardColorDescription(const RenderView& view, NameID name)
 {
     RDGTextureDesc colorDesc;
     colorDesc.name             = name;
-    colorDesc.texFormat.format = DataFormat::eR16G16B16A16SFloat;
+    colorDesc.texFormat.format = kForwardColorFormat;
     colorDesc.texFormat.width  = view.width;
     colorDesc.texFormat.height = view.height;
     colorDesc.texFormat.depth  = 1;
