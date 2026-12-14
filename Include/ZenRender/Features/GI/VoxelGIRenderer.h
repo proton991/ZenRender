@@ -387,10 +387,25 @@ private:
 
     void BindFrameData(RDGPassDescBase& pass) const;
 
-    void      BuildEnvironmentDistribution(RenderGraph& graph);
-    void      BuildLightOccluders(RenderGraph& graph);
-    bool      PrepareNativeDynamicGeometry();
-    RDGBuffer m_lightOccluders;
+    void BuildEnvironmentDistribution(RenderGraph& graph);
+    void BuildLightOccluders(RenderGraph& graph);
+    bool PrepareNativeDynamicGeometry();
+    void ReleaseLightOccluders();
+
+    struct LightOccluderKey
+    {
+        uint64_t geometry;
+        uint64_t surfaces;
+        uint64_t lights;
+        bool     pipeline;
+
+        bool operator==(const LightOccluderKey&) const = default;
+    };
+
+    RHIBuffer*       m_occluderStorage{nullptr};
+    LightOccluderKey m_occluderKey{};
+    bool             m_occludersValid{false};
+    RDGBuffer        m_lightOccluders;
 
     DistanceFieldSceneSettings BuildFieldSettings() const;
     HeapVector<AABB>           BuildLocalFieldVolumes() const;

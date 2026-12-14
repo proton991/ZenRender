@@ -1,6 +1,7 @@
 #include "ZenRender/Scene/Math.h"
 #include "ZenFoundation/Utils/Errors.h"
 #include "ZenRender/Features/GI/WorldRadianceCache.h"
+#include "ZenRender/Features/Shared/HybridGI.h"
 #include "ZenRender/Features/GI/HybridGIRenderer.h"
 #include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Scene/SceneResources.h"
@@ -13,9 +14,8 @@ namespace zen::rc
 {
 namespace
 {
-constexpr uint32_t kWorldPathBytes      = 64;
-constexpr uint32_t kWorldSegmentBytes   = 32;
-constexpr uint32_t kWorldSegmentBounces = 3;
+constexpr uint32_t kWorldPathBytes    = 48;
+constexpr uint32_t kWorldSegmentBytes = 32;
 const char* const kNames[] = {"GICacheKeys", "GICacheAccumulation", "GICacheResolved", "WorldCacheCells", "WorldCacheLighting"};
 } // namespace
 
@@ -62,7 +62,7 @@ bool WorldRadianceCache::Allocate(SceneResources& scene,
     {
         const uint32_t          strides[]    = {8, 16u * m_records, 16u * m_records, WorldCacheCellBytes};
         const RHIGPUMemoryStats memory       = m_device->GetGPUMemoryStats();
-        const uint64_t          segmentBytes = (pathBytes / kWorldPathBytes) * kWorldSegmentBounces * kWorldSegmentBytes;
+        const uint64_t          segmentBytes = (pathBytes / kWorldPathBytes) * ZEN_WORLD_SEGMENT_BOUNCES * kWorldSegmentBytes;
         // The anchor-free identity has six geometric faces per spatial patch.
         const uint32_t planned =
             PlanGIRadianceCache(memory, m_device->GetGPUInfo(), scene.GetVoxelSceneBounds().GetExtent3D(), GetRequiredBytes(),
@@ -156,7 +156,7 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
     const uint32_t   tileSize     = cacheSettings.worldCacheTileSize;
     const glm::uvec2 tiles        = (extent + (tileSize - 1u)) / tileSize;
     const uint64_t   pathBytes    = uint64_t(tiles.x) * tiles.y * kWorldPathBytes;
-    const uint64_t   segmentBytes = uint64_t(tiles.x) * tiles.y * kWorldSegmentBounces * kWorldSegmentBytes;
+    const uint64_t   segmentBytes = uint64_t(tiles.x) * tiles.y * ZEN_WORLD_SEGMENT_BOUNCES * kWorldSegmentBytes;
     const bool       ready        = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
                                  && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
                                  && segmentBytes <= m_device->GetGPUInfo().maxStorageBufferRange
@@ -256,54 +256,44 @@ void WorldRadianceCache::Record(RenderGraph&           graph,
     const RDGBuffer paths = graph.GetResourceManager()->CreateBuffer(pathDesc);
     RDGBufferDesc   segmentDesc;
     segmentDesc.name = "world_cache_segments";
-    segmentDesc.size = uint64_t(tiles.x) * tiles.y * kWorldSegmentBounces * kWorldSegmentBytes;
+    segmentDesc.size = uint64_t(tiles.x) * tiles.y * ZEN_WORLD_SEGMENT_BOUNCES * kWorldSegmentBytes;
     segmentDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    const RDGBuffer    segments = graph.GetResourceManager()->CreateBuffer(segmentDesc);
-    RDGComputePassDesc start;
-    start.SetShaderProgramName(NameID(fmt::format("WorldCacheStart{}SP", bits)));
-    start.SetPassTag("WorldCacheStart");
-    Bind(start);
-    start.BindValue("uSceneData", lighting);
-    voxelGI.BindLightingInputs(start, false);
-    voxelGI.BindEnvironmentSamplingInputs(start);
-    receiver.Bind(start);
-    start.BindStorageBuffer("WorldCachePaths", paths, RDGContentGuarantee::eFullWrite);
-    start.BindStorageBuffer("WorldCacheSegments", segments, RDGContentGuarantee::eFullWrite);
-    graph.AddComputePass(std::move(start)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
-        encoder.Dispatch((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, 1);
-    });
-    const bool   hardware = voxelGI.UsesRayTracingPipeline();
-    const bool   wave     = m_device->GetGPUInfo().supportComputeSubgroupReduction;
-    const NameID shadeProgram(fmt::format("WorldCacheShade{}{}{}SP",
-                                          hardware ? RayTransmissionShaderSuffix(scene.GetRayTransmissionMode()) : "Field",
-                                          wave ? "Wave" : "", bits));
-    for (uint32_t bounce = 0; bounce <= 3; ++bounce)
+    const RDGBuffer segments = graph.GetResourceManager()->CreateBuffer(segmentDesc);
+    const bool      hardware = voxelGI.UsesRayTracingPipeline();
+    // Publish newly claimed cells before any bounce can sample the cache.
     {
-        if (hardware)
-        {
-            RDGRayTracingPassDesc trace;
-            trace.SetShaderProgramName(NameID(fmt::format("WorldCacheTraceHits{}SP", bits)));
-            trace.SetPassTag("WorldCacheTraceHits");
-            Bind(trace);
-            receiver.Bind(trace);
-            trace.BindValue("uSceneData", lighting);
-            voxelGI.BindHardwareRayInputs(trace, false);
-            voxelGI.BindLightingInputs(trace, true);
-            voxelGI.BindEnvironmentSamplingInputs(trace);
-            trace.BindStorageBuffer("WorldCachePaths", paths);
-            SetHybridRayTracingGroups(trace, 1);
-            graph.AddRayTracingPass(std::move(trace)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
-                encoder.TraceRays(tiles.x, tiles.y, 1);
-            });
-        }
+        RDGComputePassDesc start;
+        start.SetShaderProgramName(NameID(fmt::format("WorldCacheStart{}SP", bits)));
+        start.SetPassTag("WorldCacheStart");
+        Bind(start);
+        start.BindValue("uSceneData", lighting);
+        voxelGI.BindLightingInputs(start, false);
+        voxelGI.BindEnvironmentSamplingInputs(start);
+        receiver.Bind(start);
+        start.BindStorageBuffer("WorldCachePaths", paths, RDGContentGuarantee::eFullWrite);
+        graph.AddComputePass(std::move(start)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
+            encoder.Dispatch((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, 1);
+        });
+    }
+    const bool        wave     = m_device->GetGPUInfo().supportComputeSubgroupReduction;
+    const char*       provider = hardware ? RayTransmissionShaderSuffix(scene.GetRayTransmissionMode()) : "Field";
+    const std::string suffix   = fmt::format("{}{}{}SP", provider, wave ? "Wave" : "", bits);
+    const NameID      shadeProgram("WorldCacheShade" + suffix);
+    const NameID      finalProgram("WorldCacheShadeFinal" + suffix);
+    for (uint32_t bounce = 0; bounce <= ZEN_WORLD_SEGMENT_BOUNCES; ++bounce)
+    {
         RDGComputePassDesc shade;
-        shade.SetShaderProgramName(shadeProgram);
+        const bool         finalBounce = bounce == ZEN_WORLD_SEGMENT_BOUNCES;
+        shade.SetShaderProgramName(finalBounce ? finalProgram : shadeProgram);
         shade.SetPassTag("WorldCacheShade");
         Bind(shade);
         receiver.Bind(shade);
         shade.BindValue("uSceneData", lighting);
         shade.BindStorageBuffer("WorldCachePaths", paths);
-        shade.BindStorageBuffer("WorldCacheSegments", segments);
+        // Each producer fills one complete tile plane. Only the final bounce reads those planes.
+        shade.BindStorageBuffer("WorldCacheSegments", segments,
+                                finalBounce ? RDGContentGuarantee::eConsumeProducedElements
+                                            : RDGContentGuarantee::eProducedElements);
         if (hardware)
         {
             voxelGI.BindHardwareRayInputs(shade, false);
@@ -316,7 +306,10 @@ void WorldRadianceCache::Record(RenderGraph&           graph,
         }
         voxelGI.BindEnvironmentSamplingInputs(shade);
         graph.AddComputePass(std::move(shade)).RecordPassCommands([bounce, tiles](RDGPassCmdEncoder& encoder) {
-            encoder.SetPushConstants(bounce);
+            if (bounce < ZEN_WORLD_SEGMENT_BOUNCES)
+            {
+                encoder.SetPushConstants(bounce);
+            }
             encoder.Dispatch((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, 1);
         });
     }

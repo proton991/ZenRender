@@ -81,54 +81,53 @@ struct ForwardTargets
     RDGTexture scatterLighting;
     RDGTexture scatterPosition;
     RDGTexture opaque;
-    bool       scattering{false};
-    bool       refraction{false};
 };
 
 ForwardTargets PrepareTargets(RenderGraph& graph, const SceneResources& scene, const RenderView& view, RDGTexture color)
 {
     ForwardTargets      targets;
-    const uint32_t      width               = view.width;
-    const uint32_t      height              = view.height;
+    bool                scattering          = false;
+    bool                refraction          = false;
     RDGResourceManager* resources           = graph.GetResourceManager();
     bool                displayTransparency = false;
     for (const sg::MaterialData& material : scene.GetMaterialsData())
     {
         displayTransparency |=
             material.materialProperties.y > 0.5f && material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend);
-        targets.scattering |= material.diffuseTransmissionColorFactor.w > 0.0f
-                           && glm::any(glm::greaterThan(Vec3(material.volumeScatterColorRetroreflection), Vec3(0.0f)));
-        targets.refraction |= material.sheenColorTransmission.w > 0.0f;
+        scattering |= material.diffuseTransmissionColorFactor.w > 0.0f
+                   && glm::any(glm::greaterThan(Vec3(material.volumeScatterColorRetroreflection), Vec3(0.0f)));
+        refraction |= material.sheenColorTransmission.w > 0.0f;
     }
 
     targets.displayColor =
         displayTransparency ? resources->CreateTexture(ForwardColorDescription(view, "forward_display_linear")) : color;
 
-    RDGTextureDesc scatterDesc   = ForwardColorDescription(view, "forward_scatter_lighting");
-    scatterDesc.texFormat.width  = targets.scattering ? width : 1u;
-    scatterDesc.texFormat.height = targets.scattering ? height : 1u;
-    scatterDesc.texFormat.format = DataFormat::eR32G32B32A32SFloat;
-    scatterDesc.usageFlags.SetFlag(RHITextureUsageFlagBits::eTransferDst);
-    targets.scatterLighting = resources->CreateTexture(scatterDesc);
-    scatterDesc.name        = "forward_scatter_position";
-    targets.scatterPosition = resources->CreateTexture(scatterDesc);
-    graph.AddTransferPass("InitializeScattering")
-        .ClearTexture(targets.scatterLighting, Color(0.0f))
-        .ClearTexture(targets.scatterPosition, Color(0.0f));
-
-    RDGTextureDesc opaqueDesc    = ForwardColorDescription(view, "forward_opaque");
-    opaqueDesc.texFormat.width   = targets.refraction ? width : 1u;
-    opaqueDesc.texFormat.height  = targets.refraction ? height : 1u;
-    opaqueDesc.texFormat.mipmaps = 1;
-    uint32_t mipSize             = std::max(opaqueDesc.texFormat.width, opaqueDesc.texFormat.height);
-    while (mipSize > 1)
+    if (scattering)
     {
-        ++opaqueDesc.texFormat.mipmaps;
-        mipSize /= 2;
+        RDGTextureDesc scatterDesc   = ForwardColorDescription(view, "forward_scatter_lighting");
+        scatterDesc.texFormat.format = DataFormat::eR32G32B32A32SFloat;
+        scatterDesc.usageFlags.SetFlag(RHITextureUsageFlagBits::eTransferDst);
+        targets.scatterLighting = resources->CreateTexture(scatterDesc);
+        scatterDesc.name        = "forward_scatter_position";
+        targets.scatterPosition = resources->CreateTexture(scatterDesc);
+        graph.AddTransferPass("InitializeScattering")
+            .ClearTexture(targets.scatterLighting, Color(0.0f))
+            .ClearTexture(targets.scatterPosition, Color(0.0f));
     }
-    opaqueDesc.usageFlags.SetFlag(RHITextureUsageFlagBits::eTransferDst);
-    targets.opaque = resources->CreateTexture(opaqueDesc);
-    graph.AddTransferPass("InitializeRefraction").ClearTexture(targets.opaque, Color(0.0f));
+    if (refraction)
+    {
+        RDGTextureDesc opaqueDesc    = ForwardColorDescription(view, "forward_opaque");
+        opaqueDesc.texFormat.mipmaps = 1;
+        uint32_t mipSize             = std::max(opaqueDesc.texFormat.width, opaqueDesc.texFormat.height);
+        while (mipSize > 1)
+        {
+            ++opaqueDesc.texFormat.mipmaps;
+            mipSize /= 2;
+        }
+        opaqueDesc.usageFlags.SetFlag(RHITextureUsageFlagBits::eTransferDst);
+        targets.opaque = resources->CreateTexture(opaqueDesc);
+        graph.AddTransferPass("InitializeRefraction").ClearTexture(targets.opaque, Color(0.0f));
+    }
 
     return targets;
 }
@@ -209,7 +208,7 @@ void PrepareTransparency(RenderGraph&          graph,
                          RDGTexture            color,
                          RHISampler*           sampler)
 {
-    if (targets.refraction)
+    if (targets.opaque)
     {
         RHITextureCopyRegion region{};
         region.size                       = RHIOffset3D(view.width, view.height, 1);
@@ -294,6 +293,9 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
 
     const ForwardTargets targets             = PrepareTargets(graph, scene, view, color);
     const bool           displayTransparency = targets.displayColor != color;
+    // Inactive material branches still need valid sampler2D descriptors. The BRDF LUT
+    // is already sampled by this pass and has the required floating-point view.
+    const RDGTexture lut = graph.GetResourceManager()->ImportTexture(env.pLutBRDF);
     // Ray-shadowed and hybrid forward layers read the deferred receivers' exact shadow results.
     const bool rayShadows             = voxelGI != nullptr && voxelGI->UsesRayShadows();
     const bool hybrid                 = lighting.sources.sampler != nullptr;
@@ -328,7 +330,7 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
     {
         opaqueDraws[triangles] = &noDraws;
     }
-    if (targets.scattering)
+    if (targets.scatterLighting)
     {
         DrawScattering(graph, scene, view, lighting, targets, state.m_pColorSampler, opaqueDraws);
     }
@@ -463,11 +465,13 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
 
             BindForwardScene(forward, scene, state.m_pColorSampler, lighting.sources);
             forward.BindSampledTexture("envPrefilteredMap", env.pPrefilteredSampler, env.pPrefiltered->GetDefaultView());
-            forward.BindSampledTexture("lutBRDFMap", env.pLutBRDFSampler, env.pLutBRDF->GetDefaultView());
+            forward.BindSampledTexture("lutBRDFMap", env.pLutBRDFSampler, lut);
             forward.BindSampledTexture("envSourceMap", env.pPrefilteredSampler, env.pSkybox->GetDefaultView());
-            forward.BindSampledTexture("opaqueColorMap", state.m_pTransmissionSampler, targets.opaque);
-            forward.BindSampledTexture("scatterLightingMap", state.m_pDepthSampler, targets.scatterLighting);
-            forward.BindSampledTexture("scatterPositionMap", state.m_pDepthSampler, targets.scatterPosition);
+            forward.BindSampledTexture("opaqueColorMap", state.m_pTransmissionSampler, targets.opaque ? targets.opaque : lut);
+            forward.BindSampledTexture("scatterLightingMap", state.m_pDepthSampler,
+                                       targets.scatterLighting ? targets.scatterLighting : lut);
+            forward.BindSampledTexture("scatterPositionMap", state.m_pDepthSampler,
+                                       targets.scatterPosition ? targets.scatterPosition : lut);
             if (gpuRun)
             {
                 forward.BindStorageBuffer("ForwardTriangles", state.m_forwardGPUDraws.GetTriangles());

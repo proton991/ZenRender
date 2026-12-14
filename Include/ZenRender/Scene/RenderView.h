@@ -35,6 +35,11 @@ struct RenderView
         return color;
     }
 
+    bool CoversColorTarget() const
+    {
+        return color && width == color->GetWidth() && height == color->GetHeight();
+    }
+
     RHITexture* GetDepthTarget() const
     {
         return depth;

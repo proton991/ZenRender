@@ -50,8 +50,8 @@ struct GlossyLighting
     RDGBuffer sourceLights;
     RDGBuffer uncoveredArgs;
     RDGBuffer uncoveredPixels;
-    RDGBuffer edgeArgs;
-    RDGBuffer edgePixels;
+    RDGBuffer shadeArgs;
+    RDGBuffer bounceArgs;
     bool      indirectUncovered{false};
 };
 

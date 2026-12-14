@@ -62,6 +62,9 @@ void ScreenProbeGI::Destroy()
         m_specular[side] = nullptr;
         m_cdf[side]      = nullptr;
     }
+    m_device->DestroyBuffer(m_sourceStorage);
+    m_sourceStorage = nullptr;
+    m_sourcesValid  = false;
     m_device->DestroyBuffer(m_activeProbeReset);
     m_activeProbeReset     = nullptr;
     m_useSpecular          = false;
@@ -217,6 +220,16 @@ bool ScreenProbeGI::Prepare(glm::uvec2 extent, bool useSpecular, bool hardwareTr
             m_uniforms.adaptiveTiles = adaptiveTiles;
         }
     }
+    if (ready && hardwareTracing && !m_sourceStorage)
+    {
+        RHIBufferCreateInfo sourceInfo{};
+        sourceInfo.size         = (2u * ZEN_ENVIRONMENT_MAX_SOURCES + 2u) * sizeof(Vec4);
+        sourceInfo.tag          = "screen_probe_source_lights";
+        sourceInfo.allocateType = RHIBufferAllocateType::eGPU;
+        sourceInfo.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer);
+        m_sourceStorage = m_device->CreateBuffer(sourceInfo);
+        ready           = m_sourceStorage != nullptr;
+    }
     if (!ready)
     {
         Destroy();
@@ -313,6 +326,12 @@ void ScreenProbeGI::OnRenderGraphExecuted(RenderFrameResult result)
     if (m_useSpecular)
     {
         m_glossy.OnRenderGraphExecuted(result);
+    }
+    if (m_sourceLights)
+    {
+        // Recording alone cannot publish a new environment for subsequent frames.
+        m_sourcesValid = result == RenderFrameResult::eSubmitted;
+        m_sourceLights = {};
     }
     if (m_recorded && result == RenderFrameResult::eSubmitted)
     {

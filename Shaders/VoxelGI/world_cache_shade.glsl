@@ -17,10 +17,14 @@ layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #    include "ray_optical_interface.glsl"
 #endif
 #include "world_cache_sampling.glsl"
+#ifdef WORLD_CACHE_FINAL
+const uint bounce = ZEN_WORLD_SEGMENT_BOUNCES;
+#else
 layout(push_constant) uniform WorldBounce
 {
     uint bounce;
 };
+#endif
 layout(local_size_x = 8, local_size_y = 8) in;
 // Importance across the six records depends on incident power. The cosine
 // projection for each signed axis is applied only after selecting the light.
@@ -54,11 +58,11 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 directi
         {
             continue;
         }
-        vec3       axis;
-        float      distance;
-        vec3       power  = EvaluateLight(light, position, axis, distance);
-        float      w      = HybridLuminance(power);
-        sum              += w;
+        vec3  axis;
+        float distance;
+        vec3  power  = EvaluateLight(light, position, axis, distance);
+        float w      = HybridLuminance(power);
+        sum         += w;
         if (w > 0.0 && float(HybridHash(seed ^ uint(i)) >> 8u) / 16777216.0 * sum < w)
         {
             chosen         = i;
@@ -83,8 +87,8 @@ vec3 WorldSampleLight(vec3 position, vec3 geometric, uint seed, out vec3 directi
         if (any(greaterThan(visibility, vec3(0.0))) && light.directionType.w > .5)
         {
             float distance = length(light.positionRange.xyz - position);
-            uint word = (floatBitsToUint(distance) & 0xffff0000u)
-                      | (packUnorm4x8(vec4(EncodeGBufferNormal(-direction), 0, 0)) & 0xffffu);
+            uint  word     = (floatBitsToUint(distance) & 0xffff0000u)
+                           | (packUnorm4x8(vec4(EncodeGBufferNormal(-direction), 0, 0)) & 0xffffu);
             if (word < nextLightFootprint[chosen / 4][chosen % 4])
             {
                 atomicMin(nextLightFootprint[chosen / 4][chosen % 4], word);
@@ -241,25 +245,16 @@ void main()
         segmentDir          = path.ray.xyz;
         vec3 previousNormal = DecodeGBufferNormal(unpackUnorm2x16(path.state.y));
         segmentPrevCos      = max(dot(previousNormal, path.ray.xyz), 0.0);
+        vec3 originNormal   = DecodeGBufferNormal(unpackUnorm2x16(floatBitsToUint(path.origin.w)));
 #ifdef HYBRID_FIELD_TRAVERSAL
-        vec3            originNormal = DecodeGBufferNormal(unpackUnorm2x16(floatBitsToUint(path.origin.w)));
-        HybridRayResult hit          = NativeTraceRay(path.origin.xyz, originNormal, path.ray.xyz, 1e20, true);
+        HybridRayResult hit = NativeTraceRay(path.origin.xyz, originNormal, path.ray.xyz, 1e20, true);
 #else
-        HybridRayResult hit = MakeHybridRayResult(path.hit.x != 0xffffffffu, vec3(0), vec3(0), ivec3(-1), true);
-        if (hit.hit)
-        {
-            hit.triangle     = RayTriangle(path.hit.x, path.hit.y, path.hit.z);
-            hit.barycentrics = unpackUnorm2x16(path.hit.w);
-            RaySurfaceGeometry(hit.triangle, RayVertexIndices(hit.triangle), hit.barycentrics, hit.position, hit.normal);
-            if (dot(hit.normal, path.ray.xyz) > 0.0)
-            {
-                hit.normal = -hit.normal;
-            }
-        }
+        vec3            origin = HybridTraceOrigin(path.origin.xyz, originNormal, 0.0);
+        HybridRayResult hit    = HardwareTraceRay(origin, path.ray.xyz, 1e20, true);
 #endif
         vec3 emission = vec3(0), reflectance = vec3(0), normal = hit.normal;
-        vec3 incoming   = vec3(0);
-        skyIncoming     = !hit.hit && hit.valid ? WorldSkyRadiance(path.ray.xyz) : vec3(0);
+        vec3 incoming = vec3(0);
+        skyIncoming   = !hit.hit && hit.valid ? WorldSkyRadiance(path.ray.xyz) : vec3(0);
         if (!hit.hit && hit.valid)
         {
             segmentFlags |= kWorldSegmentDirectSky;
@@ -268,7 +263,7 @@ void main()
         uint ordinal    = 0u;
         uint nextSlot   = kNoWorldCell;
         uint prevState  = path.state.w;
-        bool extend     = hit.hit && hit.valid && prevState != kTerminal && bounce < 3u;
+        bool extend     = hit.hit && hit.valid && prevState != kTerminal && bounce < ZEN_WORLD_SEGMENT_BOUNCES;
 #ifndef HYBRID_FIELD_TRAVERSAL
         vec3           direction = path.ray.xyz;
         RayMediumState media;
@@ -332,7 +327,7 @@ void main()
                 throughput *= RayMediumAttenuation(media.materials[media.depth], length(next.ray.position - hit.position));
             }
             hit    = next.ray;
-            extend = hit.hit && hit.valid && prevState != kTerminal && bounce < 3u;
+            extend = hit.hit && hit.valid && prevState != kTerminal && bounce < ZEN_WORLD_SEGMENT_BOUNCES;
             if (!hit.hit)
             {
                 if (hit.valid)
@@ -397,13 +392,13 @@ void main()
             vec3 diffTrans = vec3(0.0);
 #ifndef HYBRID_FIELD_TRAVERSAL
             float slabDepth;
-            vec3 diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, slabDepth) : vec3(0);
+            vec3  diffTransFactor = kTraceMaterialLayers ? RayHitDiffuseTransmissionFactor(hit, slabDepth) : vec3(0);
             if (any(greaterThan(diffTransFactor, vec3(0.0))))
             {
-                vec3 backAxis;
-                HybridRayResult backHit = RayDiffuseBackHit(hit, slabDepth);
-                vec3 backPower = WorldSampleLight(backHit.position, backHit.normal, seed ^ 0x51a7c3u, backAxis);
-                diffTrans      = diffTransFactor * backPower * max(dot(-normal, backAxis), 0.0);
+                vec3            backAxis;
+                HybridRayResult backHit   = RayDiffuseBackHit(hit, slabDepth);
+                vec3            backPower = WorldSampleLight(backHit.position, backHit.normal, seed ^ 0x51a7c3u, backAxis);
+                diffTrans                 = diffTransFactor * backPower * max(dot(-normal, backAxis), 0.0);
             }
 #endif
             incoming += throughput * (emission + reflectance * lighting + diffTrans);
@@ -429,7 +424,7 @@ void main()
                 {
                     nextState = bounce == 0u ? kIncludesReceiver : (giCache.grid.z > 0.0 ? kSuffixContinue : kTerminal);
                 }
-                else if (bounce < 2u)
+                else if (bounce + 1u < ZEN_WORLD_SEGMENT_BOUNCES)
                 {
                     nextState = kMaterial;
                 }
@@ -443,52 +438,50 @@ void main()
                     float nextCos = max(dot(cacheNormal.xyz, nextDir), 0.0);
                     if (nextCos > 0.0)
                     {
-                        carryReflectance = throughput * reflectance;
-                        carryFactor      = nextCos * cacheNormal.w * weight;
-                        segmentFlags    |= kWorldSegmentCarry;
+                        carryReflectance  = throughput * reflectance;
+                        carryFactor       = nextCos * cacheNormal.w * weight;
+                        segmentFlags     |= kWorldSegmentCarry;
                     }
                 }
             }
         }
     }
-    if (bounce < 3u)
+#ifndef WORLD_CACHE_FINAL
+    // Each in-bounds tile writes its slice, including inactive paths.
+    WorldSegment seg;
+    seg.a = uvec4(segmentSlot, packUnorm2x16(EncodeGBufferNormal(segmentDir)), floatBitsToUint(segmentRayWeight),
+                  packHalf2x16(vec2(carryFactor, segmentPrevCos)));
+    seg.b = uvec4(WorldPackRGBE(baseRadiance), WorldPackRGBE(skyIncoming), WorldPackRGBE(carryReflectance), segmentFlags);
+    segments[bounce * tileCount + index] = seg;
+    paths[index]                         = path;
+#else
+    vec3 nextTotal = vec3(0.0);
+    if ((segmentFlags & kWorldSegmentActive) != 0u)
     {
-        WorldSegment seg;
-        seg.a = uvec4(segmentSlot, packUnorm2x16(EncodeGBufferNormal(segmentDir)), floatBitsToUint(segmentRayWeight),
-                      packHalf2x16(vec2(carryFactor, segmentPrevCos)));
-        seg.b = uvec4(WorldPackRGBE(baseRadiance), WorldPackRGBE(skyIncoming), WorldPackRGBE(carryReflectance), segmentFlags);
-        segments[bounce * tileCount + index] = seg;
+        WorldProjectSegment(segmentSlot, segmentDir, segmentRayWeight, segmentPrevCos, baseRadiance, skyIncoming,
+                            (segmentFlags & kWorldSegmentDirectSky) != 0u);
+        nextTotal = baseRadiance + skyIncoming;
     }
-    else
+    for (int prev = int(bounce) - 1; prev >= 0; --prev)
     {
-        vec3 nextTotal = vec3(0.0);
-        if ((segmentFlags & kWorldSegmentActive) != 0u)
+        WorldSegment seg = segments[uint(prev) * tileCount + index];
+        if ((seg.b.w & kWorldSegmentActive) != 0u)
         {
-            WorldProjectSegment(segmentSlot, segmentDir, segmentRayWeight, segmentPrevCos, baseRadiance, skyIncoming,
-                                (segmentFlags & kWorldSegmentDirectSky) != 0u);
-            nextTotal = baseRadiance + skyIncoming;
+            vec2 factors = unpackHalf2x16(seg.a.w);
+            vec3 segInc  = WorldUnpackRGBE(seg.b.x);
+            if ((seg.b.w & kWorldSegmentCarry) != 0u)
+            {
+                segInc += WorldUnpackRGBE(seg.b.z) * WorldBoundRecord(nextTotal * factors.x);
+            }
+            vec3 segSky = WorldUnpackRGBE(seg.b.y);
+            WorldProjectSegment(seg.a.x, DecodeGBufferNormal(unpackUnorm2x16(seg.a.y)), uintBitsToFloat(seg.a.z), factors.y,
+                                segInc, segSky, (seg.b.w & kWorldSegmentDirectSky) != 0u);
+            nextTotal = segInc + segSky;
         }
-        for (int prev = 2; prev >= 0; --prev)
+        else
         {
-            WorldSegment seg = segments[uint(prev) * tileCount + index];
-            if ((seg.b.w & kWorldSegmentActive) != 0u)
-            {
-                vec2 factors = unpackHalf2x16(seg.a.w);
-                vec3 segInc  = WorldUnpackRGBE(seg.b.x);
-                if ((seg.b.w & kWorldSegmentCarry) != 0u)
-                {
-                    segInc += WorldUnpackRGBE(seg.b.z) * WorldBoundRecord(nextTotal * factors.x);
-                }
-                vec3 segSky = WorldUnpackRGBE(seg.b.y);
-                WorldProjectSegment(seg.a.x, DecodeGBufferNormal(unpackUnorm2x16(seg.a.y)), uintBitsToFloat(seg.a.z), factors.y,
-                                    segInc, segSky, (seg.b.w & kWorldSegmentDirectSky) != 0u);
-                nextTotal = segInc + segSky;
-            }
-            else
-            {
-                nextTotal = vec3(0.0);
-            }
+            nextTotal = vec3(0.0);
         }
     }
-    paths[index] = path;
+#endif
 }

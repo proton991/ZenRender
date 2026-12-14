@@ -4,6 +4,7 @@
 #include "ZenRender/Features/SceneCulling.h"
 #include "ZenRender/Features/DebugVisualization.h"
 #include "ZenRender/Renderer/Renderer.h"
+#include <optional>
 
 namespace zen::rc
 {
@@ -30,6 +31,9 @@ struct SceneSelection
 {
     SceneResources*       scene; // Null for a presentation-only frame.
     const DebugSelection& debug;
+    // Only the complete scene pipeline guarantees a full-view tone map after forward lighting.
+    // Standalone features leave the target undecided and keep the workspace background.
+    std::optional<bool> forwardTarget{};
 
     bool UsesLighting() const
     {

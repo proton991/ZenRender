@@ -12,9 +12,9 @@ const float kGlossyHistoryFrames = 12.0; // short history for rough or changing 
 const int kRoughProbeSampleStride = 2;
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    uvec4 extent;     // grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), pass parameter (filter index or edge-list partition)
+    uvec4 extent;     // grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), filter index
     vec4  control;    // temporal, spatial, glossy threshold, mirror threshold
-    vec4  projection; // focal/ortho scale, perspective flag, indirect uncovered flag, field compute flag
+    vec4  projection; // focal/ortho scale, perspective flag, indirect uncovered flag, uncovered threads per group
 }
 glossy;
 struct GlossyHistory
@@ -54,16 +54,16 @@ float GlossyEffectiveSampleCount(vec4 moments)
 #else
 #    define GLOSSY_ACCESS readonly
 #endif
-#ifndef GLOSSY_UNCOVERED_ONLY
+#ifndef GLOSSY_UNCOVERED_READ
 layout(std430, set = 1, binding = 101) GLOSSY_ACCESS buffer GlossyCurrent
 {
     GlossyHistory glossyCurrent[];
 };
-#ifdef GLOSSY_CLEAR
-#    define GLOSSY_PREVIOUS writeonly
-#else
-#    define GLOSSY_PREVIOUS readonly
-#endif
+#    ifdef GLOSSY_CLEAR
+#        define GLOSSY_PREVIOUS writeonly
+#    else
+#        define GLOSSY_PREVIOUS readonly
+#    endif
 layout(std430, set = 1, binding = 102) GLOSSY_PREVIOUS buffer GlossyPrevious
 {
     GlossyHistory glossyPrevious[];
@@ -108,11 +108,6 @@ layout(std430, set = 1, binding = 153) writeonly buffer GlossyUncoveredArgs
 {
     uvec4 glossyUncoveredArgs;
 };
-layout(std430, set = 1, binding = 169) writeonly buffer GlossyEdgeArgs
-{
-    uvec4 glossyEdgeArgs;
-    uvec4 glossyDirectEdgeArgs;
-};
 #elif defined(GLOSSY_UNCOVERED_WRITE)
 layout(std430, set = 1, binding = 153) buffer GlossyUncoveredArgs
 {
@@ -122,17 +117,6 @@ layout(std430, set = 1, binding = 154) writeonly buffer GlossyUncoveredPixels
 {
     uint glossyUncoveredPixels[];
 };
-#    ifndef SCREEN_PROBE_ROUGH_ONLY
-layout(std430, set = 1, binding = 169) buffer GlossyEdgeArgs
-{
-    uvec4 glossyEdgeArgs;
-    uvec4 glossyDirectEdgeArgs;
-};
-layout(std430, set = 1, binding = 170) writeonly buffer GlossyEdgePixels
-{
-    uint glossyEdgePixels[];
-};
-#    endif
 #elif defined(GLOSSY_UNCOVERED_READ)
 layout(std430, set = 1, binding = 153) readonly buffer GlossyUncoveredArgs
 {
@@ -146,12 +130,10 @@ layout(std430, set = 1, binding = 154) readonly buffer GlossyUncoveredPixels
 struct GlossyPrimaryHitRecord
 {
     uvec4 a; // x: flags (bits 0..7) | (geom << 8), y: inst, z: prim, w: packUnorm2x16(bary)
-    uvec4 b; // x: oct(primDir), y: primHitT, z: oct(directDir), w: directHitT
+    uvec4 b; // xy: FP32 octahedral sample before correction, zw: primary and direct hit distances
 };
 const uint kGlossyHitPrimary      = 1u;
 const uint kGlossyHitDirect       = 2u;
-const uint kGlossyHitMirror       = 4u;
-const uint kGlossyHitRegular      = 8u;
 const uint kGlossyHitResidualSky  = 16u;
 const uint kGlossyHitDirectMissed = 32u;
 #if defined(GLOSSY_HITS_WRITE)
@@ -163,14 +145,6 @@ layout(std430, set = 1, binding = 156) writeonly buffer GlossyDirectHits
 {
     uvec4 glossyDirectHits[];
 };
-layout(std430, set = 1, binding = 157) buffer GlossyBounceArgs
-{
-    uvec4 glossyBounceArgs;
-};
-layout(std430, set = 1, binding = 158) writeonly buffer GlossyBounceList
-{
-    uint glossyBounceList[];
-};
 layout(std430, set = 1, binding = 162) buffer GlossyShadeArgs
 {
     uvec4 glossyShadeArgs;
@@ -179,7 +153,7 @@ layout(std430, set = 1, binding = 163) writeonly buffer GlossyShadeList
 {
     uint glossyShadeList[];
 };
-#elif defined(GLOSSY_HITS_READ)
+#elif defined(GLOSSY_HITS_READ) || defined(GLOSSY_BOUNCE_READ)
 layout(std430, set = 1, binding = 155) readonly buffer GlossyPrimaryHits
 {
     GlossyPrimaryHitRecord glossyPrimaryHits[];
@@ -188,14 +162,19 @@ layout(std430, set = 1, binding = 156) readonly buffer GlossyDirectHits
 {
     uvec4 glossyDirectHits[];
 };
-layout(std430, set = 1, binding = 157) buffer GlossyBounceArgs
+// Both shading paths consume the same alpha-tested first intersection.
+uvec4 GlossyRecordedHit(GlossyPrimaryHitRecord rec, uint index, bool direct)
 {
-    uvec4 glossyBounceArgs;
-};
-layout(std430, set = 1, binding = 158) writeonly buffer GlossyBounceList
+    return direct ? glossyDirectHits[index].yxzw : uvec4(rec.a.y, rec.a.x >> 8u, rec.a.zw);
+}
+// The sampling density belongs to the original direction. Apply the
+// geometric correction only when evaluating transport, as in the trace.
+vec3 GlossyRecordedDirection(GlossyPrimaryHitRecord rec, GIDenoiseGuide guide, bool direct)
 {
-    uint glossyBounceList[];
-};
+    return direct ? reflect(-DenoiseView(guide.position), guide.normal) : DecodeGBufferNormal(uintBitsToFloat(rec.b.xy));
+}
+#endif
+#ifdef GLOSSY_HITS_READ
 layout(std430, set = 1, binding = 162) readonly buffer GlossyShadeArgs
 {
     uvec4 glossyShadeArgs;
@@ -204,6 +183,44 @@ layout(std430, set = 1, binding = 163) readonly buffer GlossyShadeList
 {
     uint glossyShadeList[];
 };
+#endif
+#if defined(GLOSSY_HITS_WRITE) || defined(GLOSSY_HITS_READ)
+layout(std430, set = 1, binding = 157) buffer GlossyBounceArgs
+{
+    uvec4 glossyBounceArgs;
+};
+layout(std430, set = 1, binding = 158) writeonly buffer GlossyBounceList
+{
+    uint glossyBounceList[];
+};
+// Each cell comes from either the mirror path or the hit shader, never both.
+// The indirect launch uses rows of 256 rays, or eight 32-thread query groups.
+void GlossyQueueBounce(ivec2 p, bool enqueue)
+{
+    uvec4 ballot = subgroupBallot(enqueue);
+    uint  count  = subgroupBallotBitCount(ballot);
+    if (count != 0u)
+    {
+        uint base = 0u;
+        if (subgroupElect())
+        {
+            base       = atomicAdd(glossyBounceArgs.w, count);
+            uint total = base + count;
+            uint width = min(total, 256u);
+            atomicMax(glossyBounceArgs.x, (width + 31u) / 32u);
+            if (total > 256u)
+            {
+                atomicMax(glossyBounceArgs.y, (total + 255u) / 256u);
+            }
+        }
+        base = subgroupBroadcastFirst(base);
+        if (enqueue)
+        {
+            uint slot              = base + subgroupBallotExclusiveBitCount(ballot);
+            glossyBounceList[slot] = uint(p.x) | (uint(p.y) << 16u);
+        }
+    }
+}
 #elif defined(GLOSSY_BOUNCE_READ)
 layout(std430, set = 1, binding = 157) readonly buffer GlossyBounceArgs
 {
@@ -246,9 +263,9 @@ GIDenoiseGuide GlossyUnpackGuide(uvec4 posId, uvec4 normInfo, out float outAniso
 GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history, bool includeRoughSamples)
 {
     // Every R8 UNORM receiver roughness is exactly representable in UNORM16.
-    uvec4 normal = history.normal;
-    vec2 surface = unpackUnorm2x16(normal.z);
-    normal.z = floatBitsToUint(surface.x);
+    uvec4 normal         = history.normal;
+    vec2  surface        = unpackUnorm2x16(normal.z);
+    normal.z             = floatBitsToUint(surface.x);
     GIDenoiseGuide guide = DenoiseUnpackGuide(history.position, normal);
     if (!includeRoughSamples && surface.x >= glossy.control.z && surface.y == 0.0)
     {
@@ -275,6 +292,13 @@ float GlossyEffectiveRoughness(float roughness, float anisotropy)
     }
     return effective;
 }
+// One bounce sample represents 1/(count * pdf) steradians. Match that area to
+// the inverse peak density of a GGX lobe at normal incidence, 4*pi*roughness^4.
+float GlossyBounceRoughness(uint count, float pdf)
+{
+    return pow(1.0 / max(4.0 * HYBRID_PI * float(count) * pdf, 1.0), .25);
+}
+
 // Filtered importance sampling of a secondary highlight. A VNDF observation covers
 // 1/(N*p) steradians, with p = D(H)*G1(V)/(4*N.V). A GGX lobe at normal incidence
 // has peak density 1/(4*pi*alpha^2). Match these areas in the same slope units used
@@ -334,8 +358,8 @@ bool GlossyReceiver(GIDenoiseGuide guide, float anisotropy)
 }
 bool GlossyProbeSample(ivec2 tile, GIDenoiseGuide guide, float anisotropy)
 {
-    return (glossy.extent.z & 8u) != 0u && guide.identity != 0u && guide.roughness >= glossy.control.z
-        && anisotropy == 0.0 && all(equal(tile % kRoughProbeSampleStride, ivec2(0)));
+    return (glossy.extent.z & 8u) != 0u && guide.identity != 0u && guide.roughness >= glossy.control.z && anisotropy == 0.0
+        && all(equal(tile % kRoughProbeSampleStride, ivec2(0)));
 }
 bool GlossyReceiver(GIDenoiseGuide guide)
 {
@@ -354,11 +378,6 @@ bool GlossyHasReflectedLights()
     return hybrid.provider.x != 0u && hybrid.reflection.x != 0u
         && (sceneUbo.lightInfo.x > 0.0 || sceneUbo.cameraLight.colorIntensity.w > 0.0
             || ((glossy.extent.z & 4u) != 0u && sceneUbo.environment.x * sceneUbo.environment.z > 0.0));
-}
-bool GlossyEdgeContrast(vec4 low, vec4 high)
-{
-    vec3 tolerance = 0.1 * max(high.rgb, vec3(0)) + vec3(.003);
-    return high.a - low.a > .25 || any(greaterThan(high.rgb - low.rgb, tolerance));
 }
 float GlossyLuma(vec3 value)
 {
@@ -444,10 +463,10 @@ float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
             float midPlane = midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
             if (midPlane <= planeLimit)
             {
-                vec3  sampleLobe   = reflect(-DenoiseView(other.position), other.normal);
-                float effRough     = GlossyEffectiveRoughness(center.roughness, centerAniso);
-                float planeWeight  = exp2((-midPlane * 1.44269504) / max(planeLimit * 0.5, 1e-8));
-                float roughWeight  =
+                vec3  sampleLobe  = reflect(-DenoiseView(other.position), other.normal);
+                float effRough    = GlossyEffectiveRoughness(center.roughness, centerAniso);
+                float planeWeight = exp2((-midPlane * 1.44269504) / max(planeLimit * 0.5, 1e-8));
+                float roughWeight =
                     (angularOverlap && !centerIsAniso)
                         ? GlossySlopeOverlap(center.roughness, other.roughness)
                         : exp2((-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0)
@@ -478,15 +497,11 @@ float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
 // Curvature-aware temporal history compatibility for rough/anisotropic glossy receivers.
 // Uses the midpoint geometric plane test so surface reprojection across curved sphere facets
 // preserves temporal accumulation during camera motion while still rejecting corners and depth edges.
-bool GlossyRoughHistoryCompatible(GIDenoiseGuide center,
-                                  float          centerAniso,
-                                  GIDenoiseGuide oldGuide,
-                                  float          oldAniso)
+bool GlossyRoughHistoryCompatible(GIDenoiseGuide center, float centerAniso, GIDenoiseGuide oldGuide, float oldAniso)
 {
     bool valid = false;
-    if (center.identity != 0u && center.identity == oldGuide.identity
-        && (centerAniso > 0.0) == (oldAniso > 0.0) && abs(centerAniso - oldAniso) <= 0.15
-        && (oldAniso > 0.0 || oldGuide.roughness >= glossy.control.w)
+    if (center.identity != 0u && center.identity == oldGuide.identity && (centerAniso > 0.0) == (oldAniso > 0.0)
+        && abs(centerAniso - oldAniso) <= 0.15 && (oldAniso > 0.0 || oldGuide.roughness >= glossy.control.w)
         && abs(center.roughness - oldGuide.roughness) <= HybridReflectionRoughnessTolerance(center.roughness))
     {
         float planeLimit = DenoisePlaneLimit(center.position);

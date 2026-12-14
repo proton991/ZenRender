@@ -196,7 +196,7 @@ void main()
                     else
                     {
                         vec3 probeNorm = DecodeGBufferNormal(unpackUnorm2x16(octNorm));
-                        planeW         = ProbePlaneAgreement(position, geometric, probePos, probeNorm);
+                        planeW         = ProbeGatherAgreement(position, geometric, probePos, probeNorm, false);
                         normalOffset   = dot(probeNorm, baseNormal) - 1.0;
                     }
                     float weight = spatial * planeW;

@@ -33,6 +33,10 @@ public:
 
 private:
     friend struct GlossyReflectionsFeature;
+    void                      BindReceiver(RDGPassDescBase&       pass,
+                                           const HybridReceivers& receiver,
+                                           const SceneResources&  scene,
+                                           uint32_t               passParameter = 0) const;
     void                      Bind(RDGPassDescBase&       pass,
                                    const HybridReceivers& receiver,
                                    const SceneResources&  scene,
@@ -41,15 +45,14 @@ private:
                                        RDGComputePassDesc&& pass,
                                        glm::uvec2           extent,
                                        glm::uvec2           groupExtent = glm::uvec2(8u)) const;
+    void                      BindSourceLights(RDGPassDescBase& pass, const GlossyLighting& glossy) const;
     void                      BindTrace(RDGPassDescBase&          pass,
                                         VoxelGIRenderer&          voxelGI,
                                         SceneResources&           scene,
                                         const WorldRadianceCache& cache,
                                         const HybridReceivers&    receiver,
                                         const GlossyLighting&     glossy,
-                                        RDGTexture                specular,
-                                        bool                      fullWriteRaw = true,
-                                        bool                      bindEdgeList = false) const;
+                                        RDGTexture                specular) const;
     static constexpr uint32_t kGlossyHistoryFrames = 12u;
     RenderDevice*             m_device;
     RHIBuffer*                m_history[2]{};

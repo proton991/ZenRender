@@ -9,6 +9,8 @@
 // bounded to ZEN_HYBRID_SAMPLE_BOUND times a local reference from receivers that have history.
 #define ZEN_HYBRID_BOUNDED_HISTORY 4.0
 #define ZEN_HYBRID_SAMPLE_BOUND    8.0
+// One segment per path for each bounce before the final backward projection.
+#define ZEN_WORLD_SEGMENT_BOUNCES 3u
 // World-cache records sum in fixed point, so each sample's irradiance/pi is bounded to this
 // (world_record_bound.glsl). Light beyond it is clipped; MaxLightIntensity bounds editor lights by it.
 #define ZEN_WORLD_IRRADIANCE_BOUND 40.0

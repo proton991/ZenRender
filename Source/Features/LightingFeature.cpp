@@ -63,20 +63,6 @@ bool ClearLightingCapture(RenderGraph&      graph,
     return valid;
 }
 
-bool UsesForwardMaterials(const SceneResources& scene)
-{
-    bool result = false;
-    for (const sg::MaterialData& material : scene.GetMaterialsData())
-    {
-        result = result || material.materialProperties.w > 0.5f || IsForwardTranslucent(material);
-    }
-    for (const SceneMeshDraw& draw : SnapshotSceneDraws(scene, GI_ALL, false))
-    {
-        result = result || draw.topology != sg::MeshTopology::Triangles;
-    }
-    return result;
-}
-
 void DrawBackground(RenderGraph&          graph,
                     const SceneResources& scene,
                     const RenderView&     view,
@@ -175,6 +161,35 @@ RDGTextureDesc ForwardColorDescription(const RenderView& view, NameID name)
     return colorDesc;
 }
 
+bool LightingFeature::UsesForwardTarget(const DeferredLightingRenderer& state, const SceneResources& scene)
+{
+    // Linear capture also needs an HDR composition target in opaque-only scenes.
+    bool forward = state.m_luminanceReadback != nullptr;
+    if (!forward)
+    {
+        for (const sg::MaterialData& material : scene.GetMaterialsData())
+        {
+            if (material.materialProperties.w > 0.5f || IsForwardTranslucent(material))
+            {
+                forward = true;
+                break;
+            }
+        }
+    }
+    if (!forward)
+    {
+        for (const SceneMeshDraw& draw : SnapshotSceneDraws(scene, GI_ALL, false))
+        {
+            if (draw.topology != sg::MeshTopology::Triangles)
+            {
+                forward = true;
+                break;
+            }
+        }
+    }
+    return forward;
+}
+
 RenderFeatureType LightingFeature::Type()
 {
     return MakeSceneFeature<LightingFeature>(
@@ -198,7 +213,8 @@ bool LightingFeature::Build(RenderBuild& build)
     m_path                              = {};
     if (valid && selection->UsesLighting())
     {
-        m_path = Shade(build.Graph(), resources->renderer, *selection->scene, *view, *surfaces, *sources, color, *skyVisible);
+        m_path = Shade(build.Graph(), resources->renderer, *selection->scene, *view, *surfaces, *sources, color, *skyVisible,
+                       selection->forwardTarget);
     }
     return valid && build.Output("path", m_path) && build.Output("color", color);
 }
@@ -210,12 +226,12 @@ LightingPath LightingFeature::Shade(RenderGraph&              graph,
                                     const GBufferTextures&    surfaces,
                                     const LightingSources&    sources,
                                     RDGTexture                color,
-                                    bool                      skyVisible)
+                                    bool                      skyVisible,
+                                    std::optional<bool>       forwardTarget)
 {
     LightingPath path;
-    path.sources = sources;
-    // The HDR composition target also serves opaque-only scenes on linear capture frames.
-    const bool forward         = UsesForwardMaterials(scene) || state.m_luminanceReadback != nullptr;
+    path.sources               = sources;
+    const bool forward         = forwardTarget ? *forwardTarget : UsesForwardTarget(state, scene);
     const bool gbuffer         = surfaces.depth && state.m_gbufferExtent == glm::uvec2(view.width, view.height);
     path.deferredOpaque        = !forward || (gbuffer && SupportsDeferredOpaque(scene.GetMaterialsData()));
     const bool rayShadows      = sources.gi && sources.gi->UsesRayShadows();

@@ -314,8 +314,10 @@ void main()
                     trackedDistance = (weight >= .01 && moments.y > 0.0 && result.slow.a < 0.95) ? moments.y : 0.0;
                 }
             }
-            result.moments = vec4(mix(moments.x, filteredLuminance * filteredLuminance, 1.0 / momentWindow), trackedDistance,
-                                  age, mix(moments.w, filteredLuminance, 1.0 / momentWindow));
+            // Estimate the precision of the same rough radiance mean that the probe gather uses.
+            float radianceWindow = roughSample ? age : momentWindow;
+            result.moments = vec4(mix(moments.x, filteredLuminance * filteredLuminance, 1.0 / radianceWindow), trackedDistance,
+                                  age, mix(moments.w, filteredLuminance, 1.0 / radianceWindow));
         }
         // A sparse ray has no radiance between lattice samples. The surface guide still
         // belongs to this texel, so a separable filter can carry neighboring observations across it.

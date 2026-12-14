@@ -384,8 +384,6 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
     manager.StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterVerticalSP", "VoxelGI/glossy_reflection_filter_vertical.comp.spv"));
     manager.StoreProgram(
-        ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyEdgeCombineSP", "VoxelGI/glossy_reflection_edge_combine.comp.spv"));
-    manager.StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularHitsSP", "VoxelGI/screen_probe_specular_hits.comp.spv"));
     manager.StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularFilterSP", "VoxelGI/screen_probe_specular_filter.comp.spv"));
@@ -427,18 +425,22 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
             {
                 if (field || SupportsHybridRayTracingPipeline(pRenderDevice->GetGPUInfo()))
                 {
-                    const NameID program(
-                        fmt::format("WorldCacheShade{}{}{}SP", field ? "Field" : "", wave ? "Wave" : "", bits));
-                    const std::string file = fmt::format("VoxelGI/world_cache_shade{}{}{}.comp.spv", field ? "_field" : "",
-                                                         wave ? "_wave" : "", bits);
-                    manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, program, file.c_str()));
-                    if (!field)
+                    for (bool finalBounce : {false, true})
                     {
-                        const NameID binaryProgram(fmt::format("WorldCacheShadeBinary{}{}SP", wave ? "Wave" : "", bits));
-                        manager.StoreProgram(ZEN_NEW()
-                                                 ComputeFileSP(pRenderDevice, binaryProgram, file.c_str(), binaryBlockers));
-                        const NameID thinProgram(fmt::format("WorldCacheShadeThin{}{}SP", wave ? "Wave" : "", bits));
-                        manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, thinProgram, file, thinBlockers));
+                        const char*       stage  = finalBounce ? "WorldCacheShadeFinal" : "WorldCacheShade";
+                        const std::string suffix = fmt::format("{}{}SP", wave ? "Wave" : "", bits);
+                        const NameID      program(fmt::format("{}{}{}", stage, field ? "Field" : "", suffix));
+                        const std::string file =
+                            fmt::format("VoxelGI/world_cache_shade{}{}{}.comp{}.spv", field ? "_field" : "",
+                                        wave ? "_wave" : "", bits, finalBounce ? ".final" : "");
+                        manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, program, file));
+                        if (!field)
+                        {
+                            const NameID binaryProgram(fmt::format("{}Binary{}", stage, suffix));
+                            manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, binaryProgram, file, binaryBlockers));
+                            const NameID thinProgram(fmt::format("{}Thin{}", stage, suffix));
+                            manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, thinProgram, file, thinBlockers));
+                        }
                     }
                 }
             }
@@ -491,17 +493,13 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
             {
-                const HeapVector<ShaderProgram::StageFile> worldModules = {
-                    {RHIShaderStage::eRayGeneration, "VoxelGI/world_cache_trace.rgen.spv"},
+                HeapVector<ShaderProgram::StageFile> screenModules = {
+                    {RHIShaderStage::eRayGeneration, "VoxelGI/screen_probe_trace_hits.rgen.spv"},
                     {RHIShaderStage::eMiss, "VoxelGI/ray_radiance.rmiss.spv"},
                     {RHIShaderStage::eMiss, "VoxelGI/ray_shadow.rmiss.spv"},
                     {RHIShaderStage::eClosestHit, fmt::format("VoxelGI/world_cache_hit_record{}.rchit.spv", bits)},
                     {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha_radiance.rahit.spv"},
                     {RHIShaderStage::eAnyHit, "VoxelGI/ray_alpha.rahit.spv"}};
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("WorldCacheTraceHits{}SP", bits)), worldModules));
-                HeapVector<ShaderProgram::StageFile> screenModules = worldModules;
-                screenModules[0].path                              = "VoxelGI/screen_probe_trace_hits.rgen.spv";
                 manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
                     pRenderDevice, NameID(fmt::format("ScreenProbeTraceHits{}SP", bits)), screenModules));
                 manager.StoreProgram(
@@ -525,53 +523,13 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                 screenModules[0].path = "VoxelGI/glossy_reflection_trace_hits.rgen.spv";
                 manager.StoreProgram(
                     ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceHits{}SP", bits)), screenModules));
-                screenModules[0].path = "VoxelGI/glossy_reflection_trace.rgen.spv";
-                screenModules[3].path = fmt::format("VoxelGI/glossy_reflection_hit{}.rchit.spv", bits);
-                manager.StoreProgram(
-                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTrace{}SP", bits)), screenModules));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyTraceBinary{}SP", bits)), screenModules, true, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceThin{}SP", bits)),
-                                                                screenModules, true, thinBlockers));
-                screenModules[0].path = "VoxelGI/glossy_reflection_uncovered.rgen.spv";
-                manager.StoreProgram(
-                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncovered{}SP", bits)), screenModules));
-                manager.StoreProgram(ZEN_NEW()
-                                         RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyUncoveredBinary{}SP", bits)),
-                                                          screenModules, true, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyUncoveredThin{}SP", bits)), screenModules, true, thinBlockers));
-                screenModules[0].path = "VoxelGI/glossy_reflection_uncovered_simple.rgen.spv";
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyUncoveredSimple{}SP", bits)), screenModules));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice,
-                                                                NameID(fmt::format("GlossyUncoveredSimpleBinary{}SP", bits)),
-                                                                screenModules, true, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(pRenderDevice,
-                                                                NameID(fmt::format("GlossyUncoveredSimpleThin{}SP", bits)),
-                                                                screenModules, true, thinBlockers));
-                screenModules[0].path = "VoxelGI/glossy_reflection_edge_shade.rgen.spv";
-                manager.StoreProgram(
-                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShade{}SP", bits)), screenModules));
-                manager.StoreProgram(ZEN_NEW()
-                                         RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyEdgeShadeBinary{}SP", bits)),
-                                                          screenModules, true, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeShadeThin{}SP", bits)), screenModules, true, thinBlockers));
-                screenModules[0].path = "VoxelGI/glossy_reflection_bounce.rgen.spv";
-                manager.StoreProgram(
-                    ZEN_NEW() RayTracingFileSP(pRenderDevice, NameID(fmt::format("GlossyBounce{}SP", bits)), screenModules));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyBounceBinary{}SP", bits)), screenModules, true, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() RayTracingFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyBounceThin{}SP", bits)), screenModules, true, thinBlockers));
                 for (bool noGuide : {false, true})
                 {
                     for (bool restir : {false, true})
                     {
                         for (bool young : {false, true})
                         {
-                            HeapVector<ShaderProgram::StageFile> worldTraceModules = worldModules;
+                            HeapVector<ShaderProgram::StageFile> worldTraceModules = screenModules;
                             worldTraceModules[0] = {RHIShaderStage::eRayGeneration,
                                                     fmt::format("VoxelGI/hybrid_trace{}{}{}.rgen.spv", restir ? "_restir" : "",
                                                                 noGuide ? "_noguide" : "", young ? "_young" : "")};
@@ -698,8 +656,6 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                                  ComputeFileSP(pRenderDevice, "LightOccludersSP", "ShadowMapping/light_occluders.comp.spv"));
         manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ReceiverVisibilityCoarseComputeSP",
                                                      "ShadowMapping/receiver_visibility_coarse.comp.spv"));
-        manager.StoreProgram(
-            ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyEdgeCoverageSP", "VoxelGI/glossy_reflection_edge_coverage.comp.spv"));
         const HashMap<uint32_t, RHIShaderSpecializationValue> opaqueShadowBlockers{{8u, false}, {9u, false}, {10u, true}};
         for (bool refine : {false, true})
         {
@@ -720,13 +676,6 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
         {
             if (bits == 32u || pRenderDevice->GetGPUInfo().supportBufferInt64Atomics)
             {
-                const std::string traceFile = fmt::format("VoxelGI/glossy_reflection_trace_query{}.comp.spv", bits);
-                manager.StoreProgram(
-                    ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyTraceQuery{}SP", bits)), traceFile));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyTraceQueryBinary{}SP", bits)), traceFile, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyTraceQueryThin{}SP", bits)), traceFile, thinBlockers));
                 const std::string shadeFile = fmt::format("VoxelGI/glossy_reflection_shade_hits{}.comp.spv", bits);
                 manager.StoreProgram(
                     ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(fmt::format("GlossyShadeHits{}SP", bits)), shadeFile));
@@ -741,21 +690,6 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                     pRenderDevice, NameID(fmt::format("GlossyBounceQueryBinary{}SP", bits)), bounceFile, binaryBlockers));
                 manager.StoreProgram(ZEN_NEW() ComputeFileSP(
                     pRenderDevice, NameID(fmt::format("GlossyBounceQueryThin{}SP", bits)), bounceFile, thinBlockers));
-                const std::string edgeShadeFile = fmt::format("VoxelGI/glossy_reflection_edge_shade_hits{}.comp.spv", bits);
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHits{}SP", bits)), edgeShadeFile));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHitsBinary{}SP", bits)), edgeShadeFile, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeShadeHitsThin{}SP", bits)), edgeShadeFile, thinBlockers));
-                const std::string edgeBounceFile = fmt::format("VoxelGI/glossy_reflection_edge_bounce_query{}.comp.spv", bits);
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeBounceQuery{}SP", bits)), edgeBounceFile));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice,
-                                                             NameID(fmt::format("GlossyEdgeBounceQueryBinary{}SP", bits)),
-                                                             edgeBounceFile, binaryBlockers));
-                manager.StoreProgram(ZEN_NEW() ComputeFileSP(
-                    pRenderDevice, NameID(fmt::format("GlossyEdgeBounceQueryThin{}SP", bits)), edgeBounceFile, thinBlockers));
                 const std::string uncoveredFile = fmt::format("VoxelGI/glossy_reflection_uncovered_query{}.comp.spv", bits);
                 manager.StoreProgram(ZEN_NEW() ComputeFileSP(
                     pRenderDevice, NameID(fmt::format("GlossyUncoveredQuery{}SP", bits)), uncoveredFile));

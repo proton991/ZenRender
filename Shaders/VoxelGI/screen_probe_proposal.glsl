@@ -69,8 +69,13 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out
         }
     }
     barrier();
-    // Its cold ray layout and its ray budget follow the frames of history it retains, plus this frame.
+    // A retained position advances the sequence actually used there. The chain age
+    // can include many frames inherited from a different anchor.
     coldAge     = relocated ? min(probe.normal.w, 1.0 + min(retainedFrames[0], retainedFrames[1])) : probe.normal.w;
+    if (history && !relocated)
+    {
+        coldAge = min(coldAge, 1.0 + float(PreviousProbeCDF(probe.source.x, 32u) >> 24u));
+    }
     float age   = coldAge;
     bool  young = age <= 32.0;
     if (hybrid.resolution.w == 0u && history && !relocated)
@@ -80,6 +85,12 @@ uint ProbeObservationBudget(ScreenProbe probe, uint lane, out float coldAge, out
     // A mature probe keeps the mature budget for as long as it lives. Its mean uses a bounded window,
     // so a further cut to one batch raised a held view's noise floor.
     uint batches = hybrid.rejection.y != 0.0 && young ? ZEN_SCREEN_PROBE_MAX_BATCHES : ProbeMatureBatches();
+    // Retained lighting guides the ray budget. While the proposal is still cold,
+    // a different world-space scramble starts at its first observation.
+    if (relocated && coldAge < kProbeColdFrames + 1.0)
+    {
+        coldAge = 1.0;
+    }
     return batches;
 }
 void ProbeRankLight(float importance, uint candidate)

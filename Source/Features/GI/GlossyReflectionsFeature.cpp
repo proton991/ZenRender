@@ -41,7 +41,6 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
         // still trace the full sky. Rough receivers trace the residual.
         const bool             residualEnvironment       = gather.probes->m_uniforms.residualEnvironment != 0u;
         const bool             sampleRoughReceivers      = gather.probes->m_pixelHistory[0].reflectionColor != nullptr;
-        const RDGBuffer        sourceLights              = probes.sourceLights;
         RDGResourceManager&    resources                 = *graph.GetResourceManager();
         const VoxelGISettings& settings                  = voxelGI.GetSettings();
         history.m_sceneRevision[history.m_current]       = scene.GetGeometryRevision() + scene.GetSurfaceRevision()
@@ -78,21 +77,15 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
         const RHIGPUInfo& gpu = history.m_device->GetGPUInfo();
         const uint64_t    pixelListBytes =
             uint64_t(receiver.uniforms.resolution.x) * receiver.uniforms.resolution.y * sizeof(uint32_t);
-        const bool useIndirectRT = voxelGI.UsesRayTracingPipeline() && gpu.rayTracing.indirect;
-        result.indirectUncovered = pixelListBytes != 0 && pixelListBytes <= gpu.maxStorageBufferRange;
-        // Each queued edge can produce up to four distinct shading records. Partition the compact
-        // pixel list before tracing, so both paths own complete pixels and every record fits.
-        // The continuation dispatch consumes 32 records per group along X. Vulkan guarantees 65535 groups.
-        constexpr uint64_t maxEdgeRecords  = 65535u * 32u;
-        constexpr uint64_t edgeRecordBytes = 48u;
-        const uint64_t     pixelCount      = pixelListBytes / sizeof(uint32_t);
-        const uint64_t     recordBudget =
-            std::min({pixelCount, maxEdgeRecords, uint64_t(gpu.maxStorageBufferRange) / edgeRecordBytes});
-        const bool packedEdges      = useIndirectRT && gpu.rayQuery.IsUsable() && receiver.uniforms.resolution.x <= 16383u
-                                   && receiver.uniforms.resolution.y <= 16383u;
-        history.m_uniforms.extent.w = packedEdges ? uint32_t(recordBudget / 4u) : 0u;
+        const bool                hardware = voxelGI.UsesRayTracingPipeline();
+        const RDGContentGuarantee rawRead =
+            hardware ? RDGContentGuarantee::eConsumeProducedElements : RDGContentGuarantee::eNone;
+        // Compact coordinates use 16 bits per axis. The query and field shaders
+        // both support a full-resolution dispatch when the list cannot fit.
+        result.indirectUncovered = pixelListBytes != 0 && pixelListBytes <= gpu.maxStorageBufferRange
+                                && receiver.uniforms.resolution.x <= 65536u && receiver.uniforms.resolution.y <= 65536u;
         history.m_uniforms.projection =
-            Vec4(projScale, perspective ? 1.0f : 0.0f, result.indirectUncovered ? 1.0f : 0.0f, useIndirectRT ? 0.0f : 1.0f);
+            Vec4(projScale, perspective ? 1.0f : 0.0f, result.indirectUncovered ? 1.0f : 0.0f, hardware ? 32.0f : 64.0f);
         RDGBufferDesc desc;
         desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
         desc.name                = "glossy_raw";
@@ -106,35 +99,39 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
         argsDesc.name = "glossy_uncovered_args";
         argsDesc.size = sizeof(glm::uvec4);
         argsDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer);
-        if (useIndirectRT)
-        {
-            argsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eDeviceAddress);
-        }
         result.uncoveredArgs = resources.CreateBuffer(argsDesc);
-        argsDesc.name        = "glossy_edge_args";
-        argsDesc.size        = 2u * sizeof(glm::uvec4);
-        result.edgeArgs      = resources.CreateBuffer(argsDesc);
         RDGBufferDesc pixelsDesc;
         pixelsDesc.name = "glossy_uncovered_pixels";
         pixelsDesc.size = result.indirectUncovered ? pixelListBytes : sizeof(uint32_t);
         pixelsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
         result.uncoveredPixels    = resources.CreateBuffer(pixelsDesc);
-        pixelsDesc.name           = "glossy_edge_pixels";
-        result.edgePixels         = resources.CreateBuffer(pixelsDesc);
         const glm::uvec2 tileGrid = (history.m_extent + glm::uvec2(7u)) / 8u;
         RDGBufferDesc    tileMaskDesc;
         tileMaskDesc.name = "glossy_tile_mask";
         tileMaskDesc.size = std::max<uint64_t>(1u, uint64_t(tileGrid.x) * tileGrid.y) * sizeof(uint32_t);
         tileMaskDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
         const RDGBuffer tileMask = resources.CreateBuffer(tileMaskDesc);
-        result.sourceLights      = sourceLights;
+        result.sourceLights      = probes.sourceLights;
+        if (hardware)
+        {
+            argsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
+            argsDesc.name                          = "glossy_shade_args";
+            result.shadeArgs                       = resources.CreateBuffer(argsDesc);
+            argsDesc.name                          = "glossy_bounce_args";
+            result.bounceArgs                      = resources.CreateBuffer(argsDesc);
+            const RDGBuffer            resetSource = resources.ImportBuffer(history.m_indirectReset);
+            RDGTransferPassCmdRecorder initialize  = graph.AddTransferPass("GlossyResetArgs");
+            initialize.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute)
+                .CopyBuffer(resetSource, result.shadeArgs, {0, 0, sizeof(glm::uvec4)})
+                .CopyBuffer(resetSource, result.bounceArgs, {0, 0, sizeof(glm::uvec4)});
+        }
         history.RecordTrace(graph, voxelGI, scene, cache, receiver, result, {});
         RDGComputePassDesc temporal;
         temporal.SetShaderProgramName("GlossyTemporalSP");
         temporal.SetPassTag("GlossyTemporal");
         temporal.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
         history.Bind(temporal, receiver, scene);
-        temporal.BindStorageBuffer("GlossyRaw", result.raw);
+        temporal.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
         temporal.BindStorageBuffer("GlossyTileMask", tileMask, RDGContentGuarantee::eFullWrite);
         history.Dispatch(graph, std::move(temporal), history.m_extent);
         // Bound lag on rough reflections. A sharp reflection retains the edges of its reflected scene.
@@ -160,13 +157,13 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
             filter.SetPassTag(filterPass == 1u ? "GlossyHistoryFix" : "GlossySpatial");
             filter.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
             history.Bind(filter, receiver, scene, filterPass);
-            filter.BindStorageBuffer("GlossyRaw", result.raw);
+            filter.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
             filter.BindStorageBuffer("GlossyTileMask", tileMask);
             if (filterPass == 1u)
             {
                 voxelGI.BindLightingInputs(filter, true);
                 voxelGI.BindSecondaryBRDF(filter);
-                filter.BindStorageBuffer("ScreenProbeSourceLights", bool(sourceLights) ? sourceLights : result.raw);
+                history.BindSourceLights(filter, result);
                 filter.BindStorageBuffer("GlossyOutput", repaired, RDGContentGuarantee::eFullWrite);
             }
             else
@@ -174,7 +171,6 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
                 filter.BindStorageBuffer("GlossyFiltered", repaired);
                 filter.BindStorageBuffer("GlossyOutput", result.filtered, RDGContentGuarantee::eFullWrite);
                 filter.BindStorageBuffer("GlossyUncoveredArgs", result.uncoveredArgs, RDGContentGuarantee::eFullWrite);
-                filter.BindStorageBuffer("GlossyEdgeArgs", result.edgeArgs, RDGContentGuarantee::eFullWrite);
             }
             const glm::uvec2 groupExtent =
                 filterPass == 1u ? glm::uvec2(ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH, 1u) : glm::uvec2(8u, 8u);
@@ -184,10 +180,10 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
     }
     return result;
 }
-void GlossyReflections::Bind(RDGPassDescBase&       pass,
-                             const HybridReceivers& receiver,
-                             const SceneResources&  scene,
-                             uint32_t               passParameter) const
+void GlossyReflections::BindReceiver(RDGPassDescBase&       pass,
+                                     const HybridReceivers& receiver,
+                                     const SceneResources&  scene,
+                                     uint32_t               passParameter) const
 {
     receiver.Bind(pass);
     pass.BindSampledTexture("receiverAlbedo", receiver.sampler, receiver.surfaces.albedo);
@@ -195,6 +191,14 @@ void GlossyReflections::Bind(RDGPassDescBase&       pass,
     uniforms.extent.w = passParameter;
     pass.BindValue("uGlossyData", uniforms);
     pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+}
+
+void GlossyReflections::Bind(RDGPassDescBase&       pass,
+                             const HybridReceivers& receiver,
+                             const SceneResources&  scene,
+                             uint32_t               passParameter) const
+{
+    BindReceiver(pass, receiver, scene, passParameter);
     pass.BindStorageBuffer("GlossyCurrent", m_history[m_current]);
     pass.BindStorageBuffer("GlossyPrevious", m_history[1u - m_current]);
 }
@@ -209,11 +213,6 @@ void GlossyReflections::BindGather(RDGPassDescBase& pass, const GlossyLighting& 
     }
     pass.BindStorageBuffer("GlossyUncoveredArgs", glossy.uncoveredArgs);
     pass.BindStorageBuffer("GlossyUncoveredPixels", glossy.uncoveredPixels, RDGContentGuarantee::eProducedElements);
-    if (!roughOnly)
-    {
-        pass.BindStorageBuffer("GlossyEdgeArgs", glossy.edgeArgs);
-        pass.BindStorageBuffer("GlossyEdgePixels", glossy.edgePixels, RDGContentGuarantee::eProducedElements);
-    }
 }
 void GlossyReflections::Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, glm::uvec2 extent, glm::uvec2 groupExtent) const
 {
@@ -222,35 +221,44 @@ void GlossyReflections::Dispatch(RenderGraph& graph, RDGComputePassDesc&& pass, 
         encoder.Dispatch(groups.x, groups.y, 1);
     });
 }
+void GlossyReflections::BindSourceLights(RDGPassDescBase& pass, const GlossyLighting& glossy) const
+{
+    if (glossy.sourceLights)
+    {
+        pass.BindStorageBuffer("ScreenProbeSourceLights", glossy.sourceLights);
+    }
+    else
+    {
+        // With residual environment sampling disabled the shader skips this binding.
+        // Use the read-only history already bound to the pass, leaving raw observations independent.
+        pass.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
+    }
+}
+
 void GlossyReflections::BindTrace(RDGPassDescBase&          pass,
                                   VoxelGIRenderer&          voxelGI,
                                   SceneResources&           scene,
                                   const WorldRadianceCache& cache,
                                   const HybridReceivers&    receiver,
                                   const GlossyLighting&     glossy,
-                                  RDGTexture                specular,
-                                  bool                      fullWriteRaw,
-                                  bool                      bindEdgeList) const
+                                  RDGTexture                specular) const
 {
-    Bind(pass, receiver, scene, bindEdgeList ? m_uniforms.extent.w : 0u);
+    const bool hardware = voxelGI.UsesRayTracingPipeline();
     cache.Bind(pass);
     if (specular)
     {
+        BindReceiver(pass, receiver, scene, 0u);
         pass.BindStorageImage("probeSpecular", specular);
-        pass.BindStorageBuffer("GlossyUncoveredArgs", bindEdgeList ? glossy.edgeArgs : glossy.uncoveredArgs);
-        pass.BindStorageBuffer("GlossyUncoveredPixels", bindEdgeList ? glossy.edgePixels : glossy.uncoveredPixels,
-                               RDGContentGuarantee::eConsumeProducedElements);
-        if (voxelGI.UsesRayTracingPipeline())
-        {
-            pass.BindStorageBuffer("GlossyRaw", glossy.raw);
-        }
+        pass.BindStorageBuffer("GlossyUncoveredArgs", glossy.uncoveredArgs);
+        pass.BindStorageBuffer("GlossyUncoveredPixels", glossy.uncoveredPixels, RDGContentGuarantee::eConsumeProducedElements);
     }
     else
     {
+        Bind(pass, receiver, scene);
         pass.BindStorageBuffer("GlossyRaw", glossy.raw,
-                               fullWriteRaw ? RDGContentGuarantee::eFullWrite : RDGContentGuarantee::eNone);
+                               hardware ? RDGContentGuarantee::eProducedElements : RDGContentGuarantee::eFullWrite);
     }
-    if (voxelGI.UsesRayTracingPipeline())
+    if (hardware)
     {
         voxelGI.BindHardwareRayInputs(pass, false, true);
         voxelGI.BindLightingInputs(pass, true);
@@ -258,14 +266,7 @@ void GlossyReflections::BindTrace(RDGPassDescBase&          pass,
         voxelGI.BindSecondaryBRDF(pass);
         const EnvTexture& env = scene.GetEnvTexture();
         pass.BindSampledTexture("envIrradianceMap", env.pIrradianceSampler, env.pIrradiance->GetDefaultView());
-        if (bool(glossy.sourceLights))
-        {
-            pass.BindStorageBuffer("ScreenProbeSourceLights", glossy.sourceLights);
-        }
-        else
-        {
-            pass.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
-        }
+        BindSourceLights(pass, glossy);
     }
     else
     {
@@ -281,47 +282,29 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
                                     const GlossyLighting&     glossy,
                                     RDGTexture                specular) const
 {
-
     const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
     if (!specular && voxelGI.UsesRayTracingPipeline())
     {
-        RDGResourceManager&       resources = *graph.GetResourceManager();
-        const RayTransmissionMode mode      = scene.GetRayTransmissionMode();
-        const char* suffix = mode == RayTransmissionMode::Binary ? "Binary" : (mode == RayTransmissionMode::Thin ? "Thin" : "");
-        const uint64_t cellCount = uint64_t(m_extent.x) * m_extent.y;
-        RDGBufferDesc  hitDesc;
+        RDGResourceManager& resources = *graph.GetResourceManager();
+        const char*         suffix    = RayTransmissionShaderSuffix(scene.GetRayTransmissionMode());
+        const uint64_t      cellCount = uint64_t(m_extent.x) * m_extent.y;
+        RDGBufferDesc       hitDesc;
         hitDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-        hitDesc.name                  = "glossy_primary_hits";
-        hitDesc.size                  = cellCount * 32u;
-        const RDGBuffer primaryHits   = resources.CreateBuffer(hitDesc);
-        hitDesc.name                  = "glossy_direct_hits";
-        hitDesc.size                  = cellCount * 16u;
-        const RDGBuffer directHits    = resources.CreateBuffer(hitDesc);
-        hitDesc.name                  = "glossy_shade_list";
-        hitDesc.size                  = cellCount * sizeof(uint32_t);
-        const RDGBuffer shadeList     = resources.CreateBuffer(hitDesc);
-        hitDesc.name                  = "glossy_bounce_list";
-        hitDesc.size                  = cellCount * sizeof(uint32_t);
-        const RDGBuffer bounceList    = resources.CreateBuffer(hitDesc);
-        const bool      useIndirectRT = m_device->GetGPUInfo().rayTracing.indirect;
-        RDGBufferDesc   argsDesc;
-        argsDesc.size = sizeof(glm::uvec4);
-        argsDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
-                                     RHIBufferUsageFlagBits::eTransferDstBuffer);
-        if (useIndirectRT)
-        {
-            argsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eDeviceAddress);
-        }
-        argsDesc.name               = "glossy_shade_args";
-        const RDGBuffer shadeArgs   = resources.CreateBuffer(argsDesc);
-        argsDesc.name               = "glossy_bounce_args";
-        const RDGBuffer bounceArgs  = resources.CreateBuffer(argsDesc);
+        hitDesc.name                = "glossy_primary_hits";
+        hitDesc.size                = cellCount * 32u;
+        const RDGBuffer primaryHits = resources.CreateBuffer(hitDesc);
+        hitDesc.name                = "glossy_direct_hits";
+        hitDesc.size                = cellCount * 16u;
+        const RDGBuffer directHits  = resources.CreateBuffer(hitDesc);
+        hitDesc.name                = "glossy_shade_list";
+        hitDesc.size                = cellCount * sizeof(uint32_t);
+        const RDGBuffer shadeList   = resources.CreateBuffer(hitDesc);
+        hitDesc.name                = "glossy_bounce_list";
+        hitDesc.size                = cellCount * sizeof(uint32_t);
+        const RDGBuffer bounceList  = resources.CreateBuffer(hitDesc);
 
-        const RDGBuffer resetSource = resources.ImportBuffer(m_indirectReset);
-        graph.AddTransferPass("GlossyResetArgs")
-            .SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute)
-            .CopyBuffer(resetSource, shadeArgs, {0, 0, sizeof(glm::uvec4)})
-            .CopyBuffer(resetSource, bounceArgs, {0, 0, sizeof(glm::uvec4)});
+        const RDGBuffer shadeArgs   = glossy.shadeArgs;
+        const RDGBuffer bounceArgs  = glossy.bounceArgs;
 
         RDGRayTracingPassDesc traceHits;
         traceHits.SetShaderProgramName(NameID(fmt::format("GlossyTraceHits{}SP", bits)));
@@ -332,7 +315,9 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
         voxelGI.BindHardwareRayInputs(traceHits, false);
         voxelGI.BindLightingInputs(traceHits, true);
         voxelGI.BindEnvironmentSamplingInputs(traceHits);
-        traceHits.BindStorageBuffer("GlossyRaw", glossy.raw, RDGContentGuarantee::eFullWrite);
+        // Trace, shade and bounce together initialize both vec4s per cell. A primary miss
+        // can emit the first value here while shading a direct hit emits the second later.
+        traceHits.BindStorageBuffer("GlossyRaw", glossy.raw, RDGContentGuarantee::eProducedElements);
         traceHits.BindStorageBuffer("GlossyPrimaryHits", primaryHits, RDGContentGuarantee::eProducedElements);
         traceHits.BindStorageBuffer("GlossyDirectHits", directHits, RDGContentGuarantee::eProducedElements);
         traceHits.BindStorageBuffer("GlossyShadeArgs", shadeArgs);
@@ -355,15 +340,8 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
         voxelGI.BindLightingInputs(shadeHits, true);
         voxelGI.BindEnvironmentSamplingInputs(shadeHits);
         voxelGI.BindSecondaryBRDF(shadeHits);
-        if (bool(glossy.sourceLights))
-        {
-            shadeHits.BindStorageBuffer("ScreenProbeSourceLights", glossy.sourceLights);
-        }
-        else
-        {
-            shadeHits.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
-        }
-        shadeHits.BindStorageBuffer("GlossyRaw", glossy.raw);
+        BindSourceLights(shadeHits, glossy);
+        shadeHits.BindStorageBuffer("GlossyRaw", glossy.raw, RDGContentGuarantee::eProducedElements);
         shadeHits.BindStorageBuffer("GlossyPrimaryHits", primaryHits, RDGContentGuarantee::eConsumeProducedElements);
         shadeHits.BindStorageBuffer("GlossyDirectHits", directHits, RDGContentGuarantee::eConsumeProducedElements);
         shadeHits.BindStorageBuffer("GlossyShadeArgs", shadeArgs);
@@ -375,248 +353,51 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
             encoder.DispatchIndirect(shadeArgs, 0);
         });
 
-        if (useIndirectRT)
-        {
-            RDGRayTracingPassDesc bounce;
-            bounce.SetShaderProgramName(NameID(fmt::format("GlossyBounce{}{}SP", suffix, bits)));
-            bounce.SetPassTag("GlossyBounce");
-            bounce.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-            BindTrace(bounce, voxelGI, scene, cache, receiver, glossy, {}, false);
-            bounce.BindStorageBuffer("GlossyBounceArgs", bounceArgs);
-            bounce.BindStorageBuffer("GlossyBounceList", bounceList, RDGContentGuarantee::eConsumeProducedElements);
-            bounce.UseIndirectBuffer(bounceArgs);
-            SetHybridRayTracingGroups(bounce, 1);
-            graph.AddRayTracingPass(std::move(bounce)).RecordPassCommands([bounceArgs](RDGPassCmdEncoder& encoder) {
-                encoder.TraceRaysIndirect(bounceArgs, 0);
-            });
-        }
-        else
-        {
-            RDGComputePassDesc bounce;
-            bounce.SetShaderProgramName(NameID(fmt::format("GlossyBounceQuery{}{}SP", suffix, bits)));
-            bounce.SetPassTag("GlossyBounce");
-            bounce.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-            BindTrace(bounce, voxelGI, scene, cache, receiver, glossy, {}, false);
-            bounce.BindStorageBuffer("GlossyBounceArgs", bounceArgs);
-            bounce.BindStorageBuffer("GlossyBounceList", bounceList, RDGContentGuarantee::eConsumeProducedElements);
-            bounce.UseIndirectBuffer(bounceArgs);
-            graph.AddComputePass(std::move(bounce)).RecordPassCommands([bounceArgs](RDGPassCmdEncoder& encoder) {
-                encoder.DispatchIndirect(bounceArgs, 0);
-            });
-        }
+        RDGComputePassDesc bounce;
+        bounce.SetShaderProgramName(NameID(fmt::format("GlossyBounceQuery{}{}SP", suffix, bits)));
+        bounce.SetPassTag("GlossyBounce");
+        bounce.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+        BindTrace(bounce, voxelGI, scene, cache, receiver, glossy, {});
+        bounce.BindStorageBuffer("GlossyPrimaryHits", primaryHits, RDGContentGuarantee::eConsumeProducedElements);
+        bounce.BindStorageBuffer("GlossyDirectHits", directHits, RDGContentGuarantee::eConsumeProducedElements);
+        bounce.BindStorageBuffer("GlossyBounceArgs", bounceArgs);
+        bounce.BindStorageBuffer("GlossyBounceList", bounceList, RDGContentGuarantee::eConsumeProducedElements);
+        bounce.UseIndirectBuffer(bounceArgs);
+        graph.AddComputePass(std::move(bounce)).RecordPassCommands([bounceArgs](RDGPassCmdEncoder& encoder) {
+            encoder.DispatchIndirect(bounceArgs, 0);
+        });
     }
     else
     {
-        const char*      stage         = specular ? "GlossyUncovered" : "GlossyTrace";
-        const glm::uvec2 extent        = specular ? glm::uvec2(receiver.uniforms.resolution) : m_extent;
-        const bool       useIndirect   = bool(specular) && glossy.indirectUncovered;
-        const bool       useIndirectRT = voxelGI.UsesRayTracingPipeline() && m_device->GetGPUInfo().rayTracing.indirect;
-        if (useIndirectRT)
+        // The uncovered list includes mirror edges. Each invocation owns a whole pixel,
+        // including any coverage samples, so no intermediate hit queue can overflow.
+        const char*        stage       = specular ? "GlossyUncovered" : "GlossyTrace";
+        const glm::uvec2   extent      = specular ? glm::uvec2(receiver.uniforms.resolution) : m_extent;
+        const bool         useIndirect = bool(specular) && glossy.indirectUncovered;
+        RDGComputePassDesc trace;
+        if (voxelGI.UsesRayTracingPipeline())
         {
-            const RayTransmissionMode mode = scene.GetRayTransmissionMode();
-            const char*               suffix =
-                mode == RayTransmissionMode::Binary ? "Binary" : (mode == RayTransmissionMode::Thin ? "Thin" : "");
-            if (useIndirect)
-            {
-                RDGRayTracingPassDesc simple;
-                simple.SetShaderProgramName(NameID(fmt::format("GlossyUncoveredSimple{}{}SP", suffix, bits)));
-                simple.SetPassTag(stage);
-                BindTrace(simple, voxelGI, scene, cache, receiver, glossy, specular, true, false);
-                SetHybridRayTracingGroups(simple, 1);
-                simple.UseIndirectBuffer(glossy.uncoveredArgs);
-                const RDGBuffer uncoveredArgs = glossy.uncoveredArgs;
-                graph.AddRayTracingPass(std::move(simple)).RecordPassCommands([uncoveredArgs](RDGPassCmdEncoder& encoder) {
-                    encoder.TraceRaysIndirect(uncoveredArgs, 0);
-                });
-
-                const uint64_t pixelCount  = uint64_t(receiver.uniforms.resolution.x) * receiver.uniforms.resolution.y;
-                const uint32_t splitPixels = m_uniforms.extent.w;
-                if (splitPixels != 0)
-                {
-                    const uint64_t      maxEdgeShadeItems = uint64_t(splitPixels) * 4u;
-                    RDGResourceManager& resources         = *graph.GetResourceManager();
-                    RDGBufferDesc       argsDesc;
-                    argsDesc.size = sizeof(glm::uvec4);
-                    argsDesc.usageFlags.SetFlags(
-                        RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
-                        RHIBufferUsageFlagBits::eTransferDstBuffer, RHIBufferUsageFlagBits::eDeviceAddress);
-                    argsDesc.name                   = "glossy_edge_shade_args";
-                    const RDGBuffer edgeShadeArgs   = resources.CreateBuffer(argsDesc);
-                    argsDesc.name                   = "glossy_edge_bounce_args";
-                    const RDGBuffer edgeBounceArgs  = resources.CreateBuffer(argsDesc);
-                    argsDesc.name                   = "glossy_edge_combine_args";
-                    const RDGBuffer edgeCombineArgs = resources.CreateBuffer(argsDesc);
-
-                    RDGBufferDesc listDesc;
-                    listDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-                    listDesc.name                   = "glossy_edge_shade_items";
-                    listDesc.size                   = maxEdgeShadeItems * 48u;
-                    const RDGBuffer edgeShadeItems  = resources.CreateBuffer(listDesc);
-                    listDesc.name                   = "glossy_edge_shade_out";
-                    listDesc.size                   = maxEdgeShadeItems * 16u;
-                    const RDGBuffer edgeShadeOut    = resources.CreateBuffer(listDesc);
-                    listDesc.name                   = "glossy_edge_bounce_list";
-                    listDesc.size                   = maxEdgeShadeItems * sizeof(uint32_t);
-                    const RDGBuffer edgeBounceList  = resources.CreateBuffer(listDesc);
-                    listDesc.name                   = "glossy_edge_combine_list";
-                    listDesc.size                   = uint64_t(splitPixels) * sizeof(glm::uvec2);
-                    const RDGBuffer edgeCombineList = resources.CreateBuffer(listDesc);
-
-                    const RDGBuffer resetSource     = resources.ImportBuffer(m_indirectReset);
-                    graph.AddTransferPass("GlossyResetEdgeArgs")
-                        .CopyBuffer(resetSource, edgeShadeArgs, {0, 0, sizeof(glm::uvec4)})
-                        .CopyBuffer(resetSource, edgeBounceArgs, {0, 0, sizeof(glm::uvec4)})
-                        .CopyBuffer(resetSource, edgeCombineArgs, {0, 0, sizeof(glm::uvec4)});
-
-                    RDGComputePassDesc coverage;
-                    coverage.SetShaderProgramName("GlossyEdgeCoverageSP");
-                    coverage.SetPassTag("GlossyEdgeCoverage");
-                    Bind(coverage, receiver, scene);
-                    voxelGI.BindHardwareRayInputs(coverage, false, false);
-                    voxelGI.BindLightingInputs(coverage, true);
-                    coverage.BindStorageBuffer("GlossyRaw", glossy.raw);
-                    coverage.BindStorageBuffer("GlossyUncoveredArgs", glossy.edgeArgs);
-                    coverage.BindStorageBuffer("GlossyUncoveredPixels", glossy.edgePixels,
-                                               RDGContentGuarantee::eConsumeProducedElements);
-                    coverage.BindStorageImage("probeSpecular", specular);
-                    coverage.BindStorageBuffer("GlossyEdgeShadeArgs", edgeShadeArgs);
-                    coverage.BindStorageBuffer("GlossyEdgeShadeItems", edgeShadeItems, RDGContentGuarantee::eProducedElements);
-                    coverage.BindStorageBuffer("GlossyEdgeCombineArgs", edgeCombineArgs);
-                    coverage.BindStorageBuffer("GlossyEdgeCombineList", edgeCombineList,
-                                               RDGContentGuarantee::eProducedElements);
-                    coverage.UseIndirectBuffer(glossy.edgeArgs);
-                    const RDGBuffer edgeArgs = glossy.edgeArgs;
-                    graph.AddComputePass(std::move(coverage)).RecordPassCommands([edgeArgs](RDGPassCmdEncoder& encoder) {
-                        encoder.DispatchIndirect(edgeArgs, 0);
-                    });
-
-                    RDGComputePassDesc shadeHits;
-                    shadeHits.SetShaderProgramName(NameID(fmt::format("GlossyEdgeShadeHits{}{}SP", suffix, bits)));
-                    shadeHits.SetPassTag("GlossyEdgeShadeHits");
-                    Bind(shadeHits, receiver, scene);
-                    cache.Bind(shadeHits);
-                    voxelGI.BindHardwareRayInputs(shadeHits, false, true);
-                    voxelGI.BindLightingInputs(shadeHits, true);
-                    voxelGI.BindEnvironmentSamplingInputs(shadeHits);
-                    voxelGI.BindSecondaryBRDF(shadeHits);
-                    if (bool(glossy.sourceLights))
-                    {
-                        shadeHits.BindStorageBuffer("ScreenProbeSourceLights", glossy.sourceLights);
-                    }
-                    else
-                    {
-                        shadeHits.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
-                    }
-                    shadeHits.BindStorageBuffer("GlossyEdgeShadeArgs", edgeShadeArgs);
-                    shadeHits.BindStorageBuffer("GlossyEdgeShadeItems", edgeShadeItems,
-                                                RDGContentGuarantee::eConsumeProducedElements);
-                    shadeHits.BindStorageBuffer("GlossyEdgeShadeOut", edgeShadeOut, RDGContentGuarantee::eProducedElements);
-                    shadeHits.BindStorageBuffer("GlossyEdgeBounceArgs", edgeBounceArgs);
-                    shadeHits.BindStorageBuffer("GlossyEdgeBounceList", edgeBounceList, RDGContentGuarantee::eProducedElements);
-                    shadeHits.UseIndirectBuffer(edgeShadeArgs);
-                    graph.AddComputePass(std::move(shadeHits)).RecordPassCommands([edgeShadeArgs](RDGPassCmdEncoder& encoder) {
-                        encoder.DispatchIndirect(edgeShadeArgs, 0);
-                    });
-
-                    RDGComputePassDesc bounce;
-                    bounce.SetShaderProgramName(NameID(fmt::format("GlossyEdgeBounceQuery{}{}SP", suffix, bits)));
-                    bounce.SetPassTag("GlossyEdgeBounce");
-                    Bind(bounce, receiver, scene);
-                    cache.Bind(bounce);
-                    voxelGI.BindHardwareRayInputs(bounce, false, true);
-                    voxelGI.BindLightingInputs(bounce, true);
-                    voxelGI.BindEnvironmentSamplingInputs(bounce);
-                    voxelGI.BindSecondaryBRDF(bounce);
-                    const EnvTexture& env = scene.GetEnvTexture();
-                    bounce.BindSampledTexture("envIrradianceMap", env.pIrradianceSampler, env.pIrradiance->GetDefaultView());
-                    if (bool(glossy.sourceLights))
-                    {
-                        bounce.BindStorageBuffer("ScreenProbeSourceLights", glossy.sourceLights);
-                    }
-                    else
-                    {
-                        bounce.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
-                    }
-                    bounce.BindStorageBuffer("GlossyEdgeShadeItems", edgeShadeItems,
-                                             RDGContentGuarantee::eConsumeProducedElements);
-                    bounce.BindStorageBuffer("GlossyEdgeShadeOut", edgeShadeOut, RDGContentGuarantee::eProducedElements);
-                    bounce.BindStorageBuffer("GlossyEdgeBounceArgs", edgeBounceArgs);
-                    bounce.BindStorageBuffer("GlossyEdgeBounceList", edgeBounceList,
-                                             RDGContentGuarantee::eConsumeProducedElements);
-                    bounce.UseIndirectBuffer(edgeBounceArgs);
-                    graph.AddComputePass(std::move(bounce)).RecordPassCommands([edgeBounceArgs](RDGPassCmdEncoder& encoder) {
-                        encoder.DispatchIndirect(edgeBounceArgs, 0);
-                    });
-
-                    RDGComputePassDesc combine;
-                    combine.SetShaderProgramName("GlossyEdgeCombineSP");
-                    combine.SetPassTag("GlossyEdgeCombine");
-                    combine.BindStorageImage("probeSpecular", specular);
-                    combine.BindStorageBuffer("GlossyEdgeShadeOut", edgeShadeOut,
-                                              RDGContentGuarantee::eConsumeProducedElements);
-                    combine.BindStorageBuffer("GlossyEdgeCombineArgs", edgeCombineArgs);
-                    combine.BindStorageBuffer("GlossyEdgeCombineList", edgeCombineList,
-                                              RDGContentGuarantee::eConsumeProducedElements);
-                    combine.UseIndirectBuffer(edgeCombineArgs);
-                    graph.AddComputePass(std::move(combine)).RecordPassCommands([edgeCombineArgs](RDGPassCmdEncoder& encoder) {
-                        encoder.DispatchIndirect(edgeCombineArgs, 0);
-                    });
-                }
-                if (splitPixels < pixelCount)
-                {
-                    RDGComputePassDesc edges;
-                    edges.SetShaderProgramName(NameID(fmt::format("{}Query{}{}SP", stage, suffix, bits)));
-                    edges.SetPassTag("GlossyUncoveredEdges");
-                    BindTrace(edges, voxelGI, scene, cache, receiver, glossy, specular, true, true);
-                    edges.UseIndirectBuffer(glossy.edgeArgs);
-                    const RDGBuffer edgeArgs = glossy.edgeArgs;
-                    graph.AddComputePass(std::move(edges)).RecordPassCommands([edgeArgs](RDGPassCmdEncoder& encoder) {
-                        encoder.DispatchIndirect(edgeArgs, sizeof(glm::uvec4));
-                    });
-                }
-            }
-            else
-            {
-                RDGRayTracingPassDesc trace;
-                trace.SetShaderProgramName(NameID(fmt::format("{}{}{}SP", stage, suffix, bits)));
-                trace.SetPassTag(stage);
-                BindTrace(trace, voxelGI, scene, cache, receiver, glossy, specular);
-                SetHybridRayTracingGroups(trace, 1);
-                graph.AddRayTracingPass(std::move(trace)).RecordPassCommands([extent](RDGPassCmdEncoder& encoder) {
-                    encoder.TraceRays(extent.x, extent.y, 1);
-                });
-            }
+            const char* suffix = RayTransmissionShaderSuffix(scene.GetRayTransmissionMode());
+            trace.SetShaderProgramName(NameID(fmt::format("GlossyUncoveredQuery{}{}SP", suffix, bits)));
         }
         else
         {
-            RDGComputePassDesc trace;
-            if (voxelGI.UsesRayTracingPipeline())
-            {
-                const RayTransmissionMode mode = scene.GetRayTransmissionMode();
-                const char*               suffix =
-                    mode == RayTransmissionMode::Binary ? "Binary" : (mode == RayTransmissionMode::Thin ? "Thin" : "");
-                trace.SetShaderProgramName(NameID(fmt::format("{}Query{}{}SP", stage, suffix, bits)));
-            }
-            else
-            {
-                trace.SetShaderProgramName(NameID(fmt::format("{}Field{}SP", stage, bits)));
-            }
-            trace.SetPassTag(stage);
-            BindTrace(trace, voxelGI, scene, cache, receiver, glossy, specular);
-            if (useIndirect)
-            {
-                trace.UseIndirectBuffer(glossy.uncoveredArgs);
-                const RDGBuffer args = glossy.uncoveredArgs;
-                graph.AddComputePass(std::move(trace)).RecordPassCommands([args](RDGPassCmdEncoder& encoder) {
-                    encoder.DispatchIndirect(args, 0);
-                });
-            }
-            else
-            {
-                const glm::uvec2 groupExtent =
-                    voxelGI.UsesRayTracingPipeline() ? (specular ? glm::uvec2(32u, 1u) : glm::uvec2(16u, 8u)) : glm::uvec2(8u);
-                Dispatch(graph, std::move(trace), extent, groupExtent);
-            }
+            trace.SetShaderProgramName(NameID(fmt::format("{}Field{}SP", stage, bits)));
+        }
+        trace.SetPassTag(stage);
+        BindTrace(trace, voxelGI, scene, cache, receiver, glossy, specular);
+        if (useIndirect)
+        {
+            trace.UseIndirectBuffer(glossy.uncoveredArgs);
+            const RDGBuffer args = glossy.uncoveredArgs;
+            graph.AddComputePass(std::move(trace)).RecordPassCommands([args](RDGPassCmdEncoder& encoder) {
+                encoder.DispatchIndirect(args, 0);
+            });
+        }
+        else
+        {
+            const glm::uvec2 groupExtent = voxelGI.UsesRayTracingPipeline() ? glm::uvec2(32u, 1u) : glm::uvec2(8u);
+            Dispatch(graph, std::move(trace), extent, groupExtent);
         }
     }
 }

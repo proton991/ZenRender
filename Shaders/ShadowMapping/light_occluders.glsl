@@ -106,7 +106,7 @@ layout(std430, set = 6, binding = 6) readonly buffer LightOccluders
 bool CachedLightOccludedSegment(int lightIndex, vec3 delta, float segmentLength, float maxCoord)
 {
     bool occluded = false;
-    if (lightIndex < MAX_SCENE_LIGHTS)
+    if (lightIndex < int(sceneUbo.lightInfo.x))
     {
         vec3          magnitude = abs(delta);
         int           axis      = magnitude.x >= magnitude.y && magnitude.x >= magnitude.z ? 0 : (magnitude.y >= magnitude.z ? 1 : 2);

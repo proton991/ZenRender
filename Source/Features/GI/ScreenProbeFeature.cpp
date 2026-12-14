@@ -443,26 +443,33 @@ void ScreenProbeGI::RecordSources(RenderGraph&           graph,
     texture.texFormat.width  = (m_extent.x + ZEN_SCREEN_PROBE_SOURCE_STRIDE - 1u) / ZEN_SCREEN_PROBE_SOURCE_STRIDE;
     texture.texFormat.height = (m_extent.y + ZEN_SCREEN_PROBE_SOURCE_STRIDE - 1u) / ZEN_SCREEN_PROBE_SOURCE_STRIDE;
     const RDGTexture coarse  = graph.GetResourceManager()->CreateTexture(texture);
-    RDGBufferDesc    buffer;
-    buffer.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer);
-    buffer.name                   = "screen_probe_source_lights";
-    buffer.size                   = (2u * ZEN_ENVIRONMENT_MAX_SOURCES + 2u) * sizeof(Vec4);
-    const RDGBuffer  lights       = graph.GetResourceManager()->CreateBuffer(buffer);
-    const glm::uvec2 coarseGroups = (glm::uvec2(texture.texFormat.width, texture.texFormat.height) + glm::uvec2(7u)) / 8u;
-    const glm::uvec2 fineGroups   = (m_extent + glm::uvec2(7u)) / 8u;
-    const glm::uvec4 dispatchGroups(coarseGroups, fineGroups);
-    // Resolve each source tile's direction, energy, and indirect dispatch extents once.
-    RDGComputePassDesc setup;
-    setup.SetShaderProgramName("ScreenProbeSourceSetupSP");
-    setup.SetPassTag("ScreenProbeSourceSetup");
-    setup.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
-    voxelGI.BindLightingInputs(setup);
-    voxelGI.BindEnvironmentSamplingInputs(setup);
-    setup.BindStorageBuffer("ScreenProbeSourceLights", lights, RDGContentGuarantee::eFullWrite);
-    graph.AddComputePass(std::move(setup)).RecordPassCommands([dispatchGroups](RDGPassCmdEncoder& encoder) {
-        encoder.SetPushConstants(dispatchGroups);
-        encoder.Dispatch(1, 1, 1);
-    });
+    // Environment revision covers texture replacement, orientation and intensity. The
+    // visibility passes still trace the current geometry and receivers every frame.
+    const bool reuse =
+        m_sourcesValid && m_sourceScene == scene.GetIdentity() && m_sourceEnvironment == scene.GetEnvironmentRevision();
+    const RDGBuffer lights = graph.GetResourceManager()->ImportBuffer(m_sourceStorage, reuse ? RDGImportContents::ePreserve
+                                                                                             : RDGImportContents::eUndefined);
+    if (!reuse)
+    {
+        m_sourcesValid                = false;
+        m_sourceScene                 = scene.GetIdentity();
+        m_sourceEnvironment           = scene.GetEnvironmentRevision();
+        const glm::uvec2 coarseGroups = (glm::uvec2(texture.texFormat.width, texture.texFormat.height) + glm::uvec2(7u)) / 8u;
+        const glm::uvec2 fineGroups   = (m_extent + glm::uvec2(7u)) / 8u;
+        const glm::uvec4 dispatchGroups(coarseGroups, fineGroups);
+        // Resolve each source tile's direction, energy, and indirect dispatch extents once.
+        RDGComputePassDesc setup;
+        setup.SetShaderProgramName("ScreenProbeSourceSetupSP");
+        setup.SetPassTag("ScreenProbeSourceSetup");
+        setup.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
+        voxelGI.BindLightingInputs(setup);
+        voxelGI.BindEnvironmentSamplingInputs(setup);
+        setup.BindStorageBuffer("ScreenProbeSourceLights", lights, RDGContentGuarantee::eFullWrite);
+        graph.AddComputePass(std::move(setup)).RecordPassCommands([dispatchGroups](RDGPassCmdEncoder& encoder) {
+            encoder.SetPushConstants(dispatchGroups);
+            encoder.Dispatch(1, 1, 1);
+        });
+    }
     const RayTransmissionMode sourceMode = scene.GetRayTransmissionMode();
     for (uint32_t stage = 0; stage < 2; ++stage)
     {

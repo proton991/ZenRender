@@ -155,6 +155,8 @@ void LoadPixelHistory(ivec2                   pixel,
                       ivec2                   extent,
                       GIDenoiseGuide          guide,
                       PackedProbeHistoryGuide currentGuide,
+                      float                   mass,
+                      bool                    observed,
                       out vec4                sky,
                       out vec4                bounce)
 {
@@ -193,18 +195,15 @@ void LoadPixelHistory(ivec2                   pixel,
     PrevPosReconstructor recon      = MakePrevPosReconstructor(base, extent);
     uint                 validMask  = 0u;
     float                support    = 0.0;
-    vec2                 tapMoment  = vec2(0);
     for (int tap = 0; tap < 4; ++tap)
     {
         ivec2 offset = ivec2(tap & 1, tap >> 1);
         ivec2 p      = base + offset;
         if (PixelHistoryTapValidFast(p, offset, extent, guide, currentGuide.normals, planeLimit, recon))
         {
-            validMask    |= 1u << uint(tap);
-            vec2  axes    = mix(1.0 - fraction, fraction, vec2(offset));
-            float weight  = axes.x * axes.y;
-            support      += weight;
-            tapMoment    += weight * vec2(offset);
+            validMask |= 1u << uint(tap);
+            vec2 axes  = mix(1.0 - fraction, fraction, vec2(offset));
+            support   += axes.x * axes.y;
         }
     }
 
@@ -230,8 +229,12 @@ void LoadPixelHistory(ivec2                   pixel,
         sky    = PixelHistoryCubic5Tap(previousSky, base, fraction, invExtent);
         bounce = PixelHistoryCubic5Tap(previousBounce, base, fraction, invExtent);
     }
-    else if (support >= .25)
+    // With no current observation, a partial footprint would extrapolate a
+    // neighbor across a silhouette. A nonempty gather can round to zero mass in FP16.
+    else if (support >= kProbeHistoryMinCoverage && (observed || validMask == 0xfu))
     {
+        // At a silhouette, keep the estimate inside the range of the valid taps.
+        // Extrapolating a one-sided slope here feeds overshoot back into the next frame.
         for (int tap = 0; tap < 4; ++tap)
         {
             if ((validMask & (1u << uint(tap))) != 0u)
@@ -247,24 +250,19 @@ void LoadPixelHistory(ivec2                   pixel,
                 }
             }
         }
-        sky    /= support;
-        bounce /= support;
-        vec2  shift    = tapMoment / support - fraction;
-        bool  alongX   = abs(shift.x) > abs(shift.y);
-        float distance = alongX ? shift.x : shift.y;
-        if (abs(distance) > .01)
+        sky     /= support;
+        bounce  /= support;
+        // For an incomplete footprint, bound history by the mass that repeated
+        // observations can sustain. The temporal blend below applies decay once.
+        float bound = support;
+        if (validMask != 0xfu && mass > 0.0)
         {
-            ivec2 nearOff = ivec2(round(tapMoment / support));
-            ivec2 farOff  = nearOff + (alongX ? ivec2(int(sign(distance)), 0) : ivec2(0, int(sign(distance))));
-            if (PixelHistoryTapValidFast(base + nearOff, nearOff, extent, guide, currentGuide.normals, planeLimit, recon)
-                && PixelHistoryTapValidFast(base + farOff, farOff, extent, guide, currentGuide.normals, planeLimit, recon))
-            {
-                vec3 slope = texelFetch(previousBounce, base + farOff, 0).rgb - texelFetch(previousBounce, base + nearOff, 0).rgb;
-                bounce.rgb = max(bounce.rgb - abs(distance) * slope, vec3(0));
-            }
+            float capacity  = min(mass * kPixelHistoryLimit, 1.0);
+            float retention = capacity * (1.0 - 1.0 / kPixelHistoryLimit);
+            bound           = min(bound, mass * capacity / (1.0 - retention));
         }
-        sky.w    = min(sky.w, support);
-        bounce.w = min(bounce.w, support);
+        sky.w    = min(sky.w, bound);
+        bounce.w = min(bounce.w, bound);
     }
 }
 
@@ -353,7 +351,7 @@ void main()
             {
                 vec3           position = HybridPosition(p);
                 GIDenoiseGuide guide    = GIDenoiseGuide(position, decodedNormal, DecodeGBufferNormal(geometric), surface.y, 0.0);
-                LoadPixelHistory(p, extent, guide, packed, oldSky, oldBounce);
+                LoadPixelHistory(p, extent, guide, packed, sampleMass, gatheredBounce.w >= 0.0, oldSky, oldBounce);
             }
             if (historyValid && (oldSky.w > 0.0 || oldBounce.w > 0.0))
             {

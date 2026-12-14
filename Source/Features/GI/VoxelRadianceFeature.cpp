@@ -2,8 +2,10 @@
 #include "ZenRender/Features/GI/VoxelizerBase.h"
 #include "ZenRender/Features/SceneShadowRenderer.h"
 #include "ZenRender/Scene/SceneResources.h"
+#include "ZenRender/Runtime/RenderDevice.h"
 #include "ZenRender/Scene/SceneDefs.h"
 #include "ZenRender/Features/Shared/EnvironmentSampling.h"
+#include <algorithm>
 #include <bit>
 
 namespace zen::rc
@@ -321,42 +323,71 @@ void VoxelGIRenderer::BuildMipChain(RenderGraph&                       graph,
 
 void VoxelGIRenderer::BuildLightOccluders(RenderGraph& graph)
 {
-    RDGBufferDesc      desc;
-    constexpr uint32_t kLightOccluderSize = 64u;
-    desc.name                             = "light_occluder_triangles";
-    desc.size = uint64_t(MaxSceneLights) * 6u * kLightOccluderSize * kLightOccluderSize * 3u * sizeof(Vec4);
-    desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-    m_lightOccluders               = graph.GetResourceManager()->CreateBuffer(desc);
-    const bool            pipeline = UsesRayTracingPipeline();
-    RDGComputePassDesc    compute;
-    RDGRayTracingPassDesc rays;
-    RDGDispatchPassDesc& pass = pipeline ? static_cast<RDGDispatchPassDesc&>(rays) : static_cast<RDGDispatchPassDesc&>(compute);
-    pass.SetPassTag("LightOccluders");
-    pass.SetShaderProgramName(pipeline ? (CountsRays() ? "LightOccludersPipelineCountsSP" : "LightOccludersPipelineSP")
-                                       : (CountsRays() ? "LightOccludersCountsSP" : "LightOccludersSP"));
-    if (CountsRays())
+    // Shadow candidates depend on world-space casters and the dense enabled-light
+    // slots. The camera light bypasses the table, so camera movement is irrelevant.
+    constexpr uint32_t      kLightOccluderSize = 64u;
+    const SceneUniformData& lighting = *reinterpret_cast<const SceneUniformData*>(m_scene->GetIndirectSceneUniformData());
+    const uint32_t          faces    = 6u * std::max(1u, static_cast<uint32_t>(lighting.lightInfo.x));
+    const uint32_t          bytes    = faces * kLightOccluderSize * kLightOccluderSize * 3u * sizeof(Vec4);
+    const bool              pipeline = UsesRayTracingPipeline();
+    const LightOccluderKey  key{m_scene->GetGeometryRevision(), m_scene->GetSurfaceRevision(),
+                                m_scene->GetLights().GetRevision(), pipeline};
+    const NameID            name("light_occluder_triangles");
+    if (!m_occluderStorage || m_occluderStorage->GetRequiredSize() != bytes)
     {
-        BindRayTotals(pass);
+        ReleaseLightOccluders();
+        m_occluderStorage = m_device->CreateStorageBuffer(bytes, nullptr, name);
     }
-    pass.BindValue("uGISettings", m_uniforms);
-    pass.BindValue("uSceneData", m_scene->GetIndirectSceneUniformData(), sizeof(SceneUniformData));
-    m_rayQuery.BindInputs(pass, *m_scene);
-    pass.BindStorageBuffer("LightOccluders", m_lightOccluders, RDGContentGuarantee::eFullWrite);
-    // Rebuild from this frame's published geometry and lights. No stale cache survives scene edits or declined frames.
-    if (pipeline)
+    RDGResourceManager& resources = *graph.GetResourceManager();
+    const bool          reuse     = m_occludersValid && key == m_occluderKey;
+    if (m_occluderStorage)
     {
-        rays.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
-                              {RHIRayTracingShaderGroupType::eMiss, 1},
-                              {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, 2, 3}});
-        graph.AddRayTracingPass(std::move(rays)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
-            encoder.TraceRays(kLightOccluderSize, kLightOccluderSize, MaxSceneLights * 6);
-        });
+        m_lightOccluders =
+            resources.ImportBuffer(m_occluderStorage, reuse ? RDGImportContents::ePreserve : RDGImportContents::eUndefined);
     }
     else
     {
-        graph.AddComputePass(std::move(compute)).RecordPassCommands([](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(kLightOccluderSize / 8u, kLightOccluderSize / 8u, MaxSceneLights * 6);
-        });
+        // Keep the transient path available when persistent allocation fails.
+        RDGBufferDesc desc;
+        desc.name = name;
+        desc.size = bytes;
+        desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
+        m_lightOccluders = resources.CreateBuffer(desc);
+    }
+    if (!reuse)
+    {
+        m_occludersValid = false;
+        m_occluderKey    = key;
+        RDGComputePassDesc    compute;
+        RDGRayTracingPassDesc rays;
+        RDGDispatchPassDesc&  pass =
+            pipeline ? static_cast<RDGDispatchPassDesc&>(rays) : static_cast<RDGDispatchPassDesc&>(compute);
+        pass.SetPassTag("LightOccluders");
+        pass.SetShaderProgramName(pipeline ? (CountsRays() ? "LightOccludersPipelineCountsSP" : "LightOccludersPipelineSP")
+                                           : (CountsRays() ? "LightOccludersCountsSP" : "LightOccludersSP"));
+        if (CountsRays())
+        {
+            BindRayTotals(pass);
+        }
+        pass.BindValue("uGISettings", m_uniforms);
+        pass.BindValue("uSceneData", lighting);
+        m_rayQuery.BindInputs(pass, *m_scene);
+        pass.BindStorageBuffer("LightOccluders", m_lightOccluders, RDGContentGuarantee::eFullWrite);
+        if (pipeline)
+        {
+            rays.SetShaderGroups({{RHIRayTracingShaderGroupType::eRayGeneration, 0},
+                                  {RHIRayTracingShaderGroupType::eMiss, 1},
+                                  {RHIRayTracingShaderGroupType::eHit, kUnusedRayTracingShader, 2, 3}});
+            graph.AddRayTracingPass(std::move(rays)).RecordPassCommands([faces](RDGPassCmdEncoder& encoder) {
+                encoder.TraceRays(kLightOccluderSize, kLightOccluderSize, faces);
+            });
+        }
+        else
+        {
+            graph.AddComputePass(std::move(compute)).RecordPassCommands([faces](RDGPassCmdEncoder& encoder) {
+                encoder.Dispatch(kLightOccluderSize / 8u, kLightOccluderSize / 8u, faces);
+            });
+        }
     }
 }
 

@@ -213,6 +213,12 @@ vec3 GlossyHitLighting(HybridRayResult hit,
         vec4  source       = (hitPayload.skipNormalMap & kGlossyResidualSky) != 0u ? sourceLights[0] : vec4(0);
         float sourceCosine = WORLD_HAS_SKY_SOURCE && source.w > 0.0 ? max(dot(normal, source.xyz), 0.0) : 0.0;
         vec4  indirect     = WorldLookupFilteredIndirect(hit.position, hit.normal, normal, true, sourceCosine);
+        if (returnLobe && !sampledRough)
+        {
+            // Match the compact mirror path at its handoff. Scale premultiplied
+            // irradiance and support together so the traced residual goes to zero.
+            indirect /= max(indirect.a, kGlossyFullCacheSupport);
+        }
         if (sourceCosine > 0.0 && indirect.a > 0.0 && dot(hit.normal, source.xyz) > 0.0)
         {
             vec3  origin      = HybridTraceOrigin(hit.position, hit.normal, 0.0);

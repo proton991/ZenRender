@@ -150,6 +150,11 @@ private:
     // This frame's per-pixel environment sources (RecordSources), when the gather lights them.
     RDGTexture m_sourceVisibility;
     RDGBuffer  m_sourceLights;
+    // The dispatch dimensions are fixed by Prepare until this allocation is destroyed.
+    RHIBuffer* m_sourceStorage{nullptr};
+    uint64_t   m_sourceScene{0};
+    uint64_t   m_sourceEnvironment{0};
+    bool       m_sourcesValid{false};
     // Whether the last allocation requested a pixel history. Its resources stay null if memory ran out.
     bool m_pixelHistoryRequested{false};
     // Whether the pixel history holds the residual sky without the per-pixel sources, as submitted

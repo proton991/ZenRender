@@ -52,11 +52,14 @@ void main()
         normal              = normalLengthSquared > 1e-12 && !isinf(normalLengthSquared) ? normalize(normal) : vec3(0, 1, 0);
         // Alpha stores the workflow's diffuse weight, including dielectric/specular loss.
         normalDiffuse = vec4(normal * 0.5 + 0.5, VoxelDiffuseWeight(material, uv0, uv1));
-        emission      = vec4(material.emissiveFactor.rgb
-                                 * MaterialSlotTexture(material, 4, material.emissiveTexIndex,
-                                                       MaterialTransformedUV(material, 4, material.emissiveTexSet, uv0, uv1))
-                                       .rgb,
-                             0);
+        if (material.materialProperties.y <= 0.5)
+        {
+            emission = vec4(material.emissiveFactor.rgb
+                                * MaterialSlotTexture(material, 4, material.emissiveTexIndex,
+                                                      MaterialTransformedUV(material, 4, material.emissiveTexSet, uv0, uv1))
+                                      .rgb,
+                            0);
+        }
     }
     imageStore(voxelAlbedo, p, albedo);
 #ifdef AVERAGED_REFLECTANCE

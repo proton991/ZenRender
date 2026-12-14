@@ -15,7 +15,7 @@ constexpr uint32_t kForwardSortMaxKeys   = kForwardSortGroupSize * kForwardSortM
 bool SupportsForwardDepthSort(const RHIGPUInfo& gpu, uint32_t count);
 
 // Stable ascending uint32 depth keys with uint32 triangle identities. The caller
-// produces all input keys before this pass. Eight 4-bit passes finish in input;
+// produces all input keys before this pass. Four 8-bit passes finish in input;
 // failure declares no sorting passes and returns an empty handle.
 RDGBuffer AddForwardDepthSort(RenderDevice& device, RenderGraph& graph, RDGBuffer input, uint32_t count);
 } // namespace zen::rc

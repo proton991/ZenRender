@@ -4,6 +4,9 @@ layout(std140, set = 1, binding = 133) uniform uScreenProbeHistory
     vec4 previousWorldOrigin;
 }
 pixelHistory;
+// A lone reprojected tap must cover at least one quarter of a bilinear footprint.
+const float kProbeHistoryMinCoverage = 0.25;
+
 struct PackedProbeHistoryGuide
 {
     uint depth;

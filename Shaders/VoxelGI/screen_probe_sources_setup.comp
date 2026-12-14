@@ -14,7 +14,7 @@ layout(push_constant) uniform SourceDispatch
     uvec4 groups; // xy: coarse groups, zw: fine groups
 };
 layout(local_size_x = ZEN_ENVIRONMENT_MAX_SOURCES) in;
-// Resolve each source tile once per frame; the per-pixel passes only read the result.
+// Source tiles and dispatch sizes stay valid until the environment or view extent changes.
 void main()
 {
     uint  source    = gl_LocalInvocationIndex;

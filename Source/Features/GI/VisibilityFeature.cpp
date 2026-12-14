@@ -149,6 +149,7 @@ bool VoxelGIRenderer::BuildRayQueryGraph(RenderGraph& graph)
         // pending or failed build from the frame that requested it.
         if (requestedMask == 0 && (previousHardware || m_requestedHardware))
         {
+            ReleaseLightOccluders();
             m_rayQuery.Destroy();
         }
         m_requestedHardware = requestedMask != 0;

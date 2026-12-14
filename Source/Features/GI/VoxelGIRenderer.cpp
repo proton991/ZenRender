@@ -347,6 +347,7 @@ bool VoxelGIRenderer::Init()
 
 void VoxelGIRenderer::SetRenderScene(SceneResources* scene)
 {
+    ReleaseLightOccluders();
     m_rayQuery.Destroy();
     m_nativeDynamicGeometry.Destroy(*m_device);
     m_nativeDynamicRevision = 0;
@@ -374,6 +375,14 @@ void VoxelGIRenderer::SetRenderScene(SceneResources* scene)
     m_environmentRevision         = 0;
 
     m_radianceValid               = false;
+}
+
+void VoxelGIRenderer::ReleaseLightOccluders()
+{
+    m_device->DestroyBuffer(m_occluderStorage);
+    m_occluderStorage = nullptr;
+    m_lightOccluders  = {};
+    m_occludersValid  = false;
 }
 
 void VoxelGIRenderer::PrepareLightCache(bool requested)
@@ -639,6 +648,13 @@ void VoxelGIRenderer::OnRenderGraphExecuted(RenderFrameResult result)
 {
     const bool succeeded = result == RenderFrameResult::eSubmitted;
 
+    if (m_lightOccluders)
+    {
+        // Only a submitted graph publishes the table for later frames.
+        m_occludersValid = succeeded && m_occluderStorage != nullptr;
+        m_lightOccluders = {};
+    }
+
     if (succeeded)
     {
         ++m_frame;
@@ -699,6 +715,7 @@ void VoxelGIRenderer::OnVisibilityGraphExecuted(RenderFrameResult result)
 
 void VoxelGIRenderer::Destroy()
 {
+    ReleaseLightOccluders();
     m_rayQuery.Destroy();
     m_nativeDynamicGeometry.Destroy(*m_device);
     m_nativeDynamicRevision = 0;

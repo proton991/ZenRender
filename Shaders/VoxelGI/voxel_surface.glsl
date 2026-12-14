@@ -46,6 +46,12 @@ vec4 VoxelMaterialAlbedo(Material material, vec2 uv0, vec2 uv1, vec4 color)
 }
 float VoxelDiffuseWeight(Material material, vec2 uv0, vec2 uv1)
 {
+    // Keep the voxel occupied while excluding unlit display color from both
+    // the owner and the averaged diffuse reflectance.
+    if (material.materialProperties.y > 0.5)
+    {
+        return 0.0;
+    }
     if (material.surfaceProperties.w > 0.5)
     {
         vec3 specular = material.specularGlossiness.rgb * MaterialFeatureTexture(material, 3, uv0, uv1).rgb;

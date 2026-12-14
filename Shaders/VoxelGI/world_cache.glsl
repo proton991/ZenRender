@@ -173,11 +173,19 @@ vec3 WorldSurfaceTap(vec3                  position,
 }
 // A separable cubic B-spline integrates neighboring surface cells. Keep the covered
 // kernel mass so a first observation at its edge cannot light the entire receiver.
-vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int level, bool poolObservations, float sourceCosine)
+vec4 WorldFilteredIrradiance(vec3     position,
+                             vec3     geometric,
+                             vec3     normal,
+                             int      level,
+                             bool     poolObservations,
+                             float    sourceCosine,
+                             bool     filterDirect,
+                             out vec3 direct)
 {
     WorldSurfaceFootprint footprint = WorldFootprint(position, geometric, level);
     ivec3                 axes      = footprint.axes;
     vec4                  value     = vec4(0);
+    direct                               = vec3(0);
     float                 varianceWeight = 0.0;
     ivec2                 base      = ivec2(floor(footprint.phase));
     for (int j = -1; j <= 2; ++j)
@@ -225,6 +233,14 @@ vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int lev
                     w               = spatial * count / (1.0 + count);
                     varianceWeight += w * w / max(samples, 1.0);
                 }
+                // The two sets share a spatial key and resolve their samples together.
+                // Keep them separate for the local specular control variate.
+                if (filterDirect)
+                {
+                    bool haveDirect;
+                    direct +=
+                        w * WorldEvaluateRecords(slot, geometric, normal, WORLD_DIRECT_RECORD, WORLD_DIRECT_RECORD, haveDirect);
+                }
                 value += w * vec4(tap, 1.0);
             }
         }
@@ -234,7 +250,9 @@ vec4 WorldFilteredIrradiance(vec3 position, vec3 geometric, vec3 normal, int lev
         // Variance of an interpolated mean is proportional to sum(w*w/n)/sum(w)^2.
         float effectiveSamples = value.a * value.a / max(varianceWeight, 1e-20);
         // Keep missing spatial support available for the parent level or the continuation.
-        value *= effectiveSamples / (1.0 + effectiveSamples);
+        float confidence  = effectiveSamples / (1.0 + effectiveSamples);
+        value            *= confidence;
+        direct           *= confidence;
     }
     return value;
 }
@@ -284,16 +302,32 @@ vec3 WorldLookup(vec3     position,
 {
     return WorldLookup(position, geometric, normal, feedback, selection, true, found, usable, sampledSlot);
 }
-vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal, bool poolObservations, float sourceCosine)
+vec4 WorldLookupFiltered(vec3     position,
+                         vec3     geometric,
+                         vec3     normal,
+                         bool     poolObservations,
+                         float    sourceCosine,
+                         bool     filterDirect,
+                         out vec3 direct)
 {
-    int level = WorldLevel(position);
-    vec4 field = WorldFilteredIrradiance(position, geometric, normal, level, poolObservations, sourceCosine);
+    int  level = WorldLevel(position);
+    vec4 field =
+        WorldFilteredIrradiance(position, geometric, normal, level, poolObservations, sourceCosine, filterDirect, direct);
     if (field.a < 1.0)
     {
-        field += max(1.0 - field.a, 0.0)
-               * WorldFilteredIrradiance(position, geometric, normal, level + 1, poolObservations, sourceCosine);
+        vec3  parentDirect;
+        vec4  parent   = WorldFilteredIrradiance(position, geometric, normal, level + 1, poolObservations, sourceCosine,
+                                                 filterDirect, parentDirect);
+        float missing  = max(1.0 - field.a, 0.0);
+        field         += missing * parent;
+        direct        += missing * parentDirect;
     }
     return field;
+}
+vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal, bool poolObservations, float sourceCosine)
+{
+    vec3 unused;
+    return WorldLookupFiltered(position, geometric, normal, poolObservations, sourceCosine, false, unused);
 }
 vec4 WorldLookupFilteredIndirect(vec3 position, vec3 geometric, vec3 normal)
 {

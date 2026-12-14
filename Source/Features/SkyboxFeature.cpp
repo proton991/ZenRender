@@ -31,17 +31,19 @@ bool SkyboxFeature::Build(RenderBuild& build)
     const bool valid = selection && color && (!draw || (skybox && *skybox && view && view->depth));
     if (valid && draw)
     {
-        const SceneResources& scene = *selection->scene;
-        const EnvTexture&     env   = scene.GetEnvTexture();
-        (*skybox)->RecordPendingEnvironment(build.Graph(), env);
-
+        (*skybox)->RecordPendingEnvironment(build.Graph(), selection->scene->GetEnvTexture());
+    }
+    if (valid && draw && !selection->forwardTarget.value_or(false))
+    {
         if (!m_visible)
         {
             build.Graph().AddTransferPass("SkyboxClear").ClearTexture(color, Color(0.0f, 0.0f, 0.0f, 1.0f));
         }
         else
         {
-            RHIGfxPipelineStates states{};
+            const SceneResources& scene = *selection->scene;
+            const EnvTexture&     env   = scene.GetEnvTexture();
+            RHIGfxPipelineStates  states{};
             states.primitiveType               = RHIDrawPrimitiveType::eTriangleList;
             states.rasterizationState.cullMode = RHIPolygonCullMode::eDisabled;
             states.depthStencilState =

@@ -1,8 +1,4 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_ballot : require
-// The caller requires compute subgroup ballots. Rank first by input block, then
-// subgroup, then lane, so equal keys retain their original triangle order.
 layout(local_size_x = 256) in;
 layout(push_constant) uniform SortParameters
 {
@@ -20,55 +16,60 @@ layout(std430, set = 1, binding = 2) readonly buffer SortOffsets
 {
     uint blockOffsets[];
 };
-// A subgroup can contain as few as one invocation. Avoid assuming a vendor's
-// warp size when reserving the per-subgroup histogram.
-shared uint subgroupCounts[16 * 256];
-shared uint activeCounts[256];
+// Each bucket has a bit per input lane. The eight words are ordered by
+// input index, independent of the device's subgroup width and lane mapping.
+shared uint masks[8][256];
+shared uint totals[256];
+shared uint rowTotals[16];
 void        main()
 {
-    // Vulkan does not relate subgroup lanes to LocalInvocationIndex, and a
-    // subgroup can have inactive lanes. Assign a dense input range from the
-    // actual active mask instead of relying on either ordering assumption.
-    uvec4 activeVotes = subgroupBallot(true);
-    if (subgroupElect())
-    {
-        activeCounts[gl_SubgroupID] = subgroupBallotBitCount(activeVotes);
-    }
-    barrier();
-    uint lane = subgroupBallotExclusiveBitCount(activeVotes);
-    for (uint subgroup = 0u; subgroup < gl_SubgroupID; ++subgroup)
-    {
-        lane += activeCounts[subgroup];
-    }
-    uint  index = gl_WorkGroupID.x * 256u + lane;
+    uint  lane  = gl_LocalInvocationIndex;
+    uint  index = gl_GlobalInvocationID.x;
     bool  valid = index < config.x;
     uvec2 key   = valid ? inputKeys[index] : uvec2(0);
-    uint  digit = (key.x >> config.z) & 15u;
-    uint  rank  = 0u;
-    for (uint bucket = 0u; bucket < 16u; ++bucket)
+    uint  digit = (key.x >> config.z) & 255u;
+    uint  word  = lane / 32u;
+    uint  bit   = 1u << (lane % 32u);
+    for (uint i = 0u; i < 8u; ++i)
     {
-        uvec4 votes = subgroupBallot(valid && digit == bucket);
-        if (digit == bucket)
+        masks[i][lane] = 0u;
+    }
+    totals[lane] = blockOffsets[256u * config.y + lane];
+    barrier();
+    if (valid)
+    {
+        atomicOr(masks[word][digit], bit);
+    }
+
+    // Sum the 256 bucket totals in rows, then each key needs at most
+    // fifteen complete rows and fifteen preceding buckets in its row.
+    if (lane < 16u)
+    {
+        uint sum = 0u;
+        for (uint i = 0u; i < 16u; ++i)
         {
-            rank = subgroupBallotExclusiveBitCount(votes);
+            sum += totals[lane * 16u + i];
         }
-        if (subgroupElect())
-        {
-            subgroupCounts[bucket * 256u + gl_SubgroupID] = subgroupBallotBitCount(votes);
-        }
+        rowTotals[lane] = sum;
     }
     barrier();
     if (valid)
     {
-        for (uint subgroup = 0u; subgroup < gl_SubgroupID; ++subgroup)
+        uint destination = blockOffsets[digit * config.y + gl_WorkGroupID.x];
+        for (uint row = 0u; row < digit / 16u; ++row)
         {
-            rank += subgroupCounts[digit * 256u + subgroup];
+            destination += rowTotals[row];
         }
-        uint destination = blockOffsets[digit * config.y + gl_WorkGroupID.x] + rank;
-        for (uint bucket = 0u; bucket < digit; ++bucket)
+        for (uint bucket = digit & ~15u; bucket < digit; ++bucket)
         {
-            destination += blockOffsets[16u * config.y + bucket];
+            destination += totals[bucket];
         }
-        outputKeys[destination] = key;
+        // Count only earlier keys with this digit to preserve stable ties.
+        for (uint i = 0u; i < word; ++i)
+        {
+            destination += bitCount(masks[i][digit]);
+        }
+        destination             += bitCount(masks[word][digit] & (bit - 1u));
+        outputKeys[destination]  = key;
     }
 }

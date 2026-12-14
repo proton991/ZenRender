@@ -263,8 +263,13 @@ uint ProbeSamplingFrame()
 // contiguous power-of-two Sobol interval, which covers each new receiver within this frame.
 vec2 ProbeBatchSample(uint index, uint seed, uint ray, uint batch, uint batches)
 {
+    // Give a newly visible world anchor the same initial quadrature on each visit.
+    // Its first observations advance by age. The learned proposal retains its own
+    // global Sobol sequence and single-frame integration keeps its configured phase.
+    uint age         = uint(ProbeColdAge(index));
+    bool cold        = screenProbe.layoutInfo.w > 1u && age <= kProbeColdFrames;
     uint count       = batches - 1u;
-    uint frame       = ProbeSamplingFrame();
+    uint frame       = cold ? age : ProbeSamplingFrame();
     uint sampleIndex = frame & 63u;
     uint dimension   = 0x83a91u;
     if (batch != 0u)
@@ -273,9 +278,8 @@ vec2 ProbeBatchSample(uint index, uint seed, uint ray, uint batch, uint batches)
         dimension   = 0x7c51a3u ^ HybridHash(count);
     }
     // The initial light-only proposal and the first learned proposal use independent scrambles.
-    bool cold = ProbeColdAge(index) <= kProbeColdFrames;
-    uint key  = HybridHash((frame >> 6u) ^ dimension ^ (cold && screenProbe.layoutInfo.w > 1u ? 0x1b873593u : 0u));
-    vec2 u    = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
+    uint key = HybridHash((frame >> 6u) ^ dimension ^ (cold ? 0x1b873593u : 0u));
+    vec2 u   = HybridSkySample(uvec2(seed, ray), sampleIndex, key);
     // A lane samples the same proposal in each batch. Cover both coordinates within this
     // frame, permuting rows across anchors and frames to preserve the joint distribution.
     uint shuffle = HybridHash(seed ^ HybridHash(ray) ^ HybridHash(frame));

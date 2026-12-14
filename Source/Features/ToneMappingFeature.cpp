@@ -80,7 +80,11 @@ void AddToneMapPass(RenderGraph&      graph,
     toneMap.SetPassTag(opaque ? "ForwardOpaqueDisplay" : "ForwardToneMap");
     toneMap.SetPipelineStates(fullscreenState);
     toneMap.SetRenderArea(0, 0, view.width, view.height);
-    toneMap.AddColorOutput(target, opaque ? RHIRenderTargetLoadOp::eClear : RHIRenderTargetLoadOp::eLoad);
+    // The intermediate display texture matches the view. A larger final target must
+    // preserve pixels outside the unblended triangle's render area.
+    const bool fullTarget = opaque || view.CoversColorTarget();
+    toneMap.AddColorOutput(target, fullTarget ? RHIRenderTargetLoadOp::eNone : RHIRenderTargetLoadOp::eLoad,
+                           RHIRenderTargetStoreOp::eStore, fullTarget);
     toneMap.BindSampledTexture("sceneColorMap", sampler, source);
     graph.AddGraphicsPass(std::move(toneMap)).RecordPassCommands([mode](RDGPassCmdEncoder& encoder) {
         encoder.SetPushConstants(static_cast<uint32_t>(mode));

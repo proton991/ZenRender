@@ -22,30 +22,19 @@ void GlossyPixelGradient(ivec2 p, ivec2 axis, GIDenoiseGuide center, out vec3 po
     position -= center.geometric * dot(position, center.geometric);
 }
 // Coverage rays use the same alpha-tested geometry as shading rays.
-uvec2 GlossyCoverageGeometry(vec3 origin, vec3 direction)
+uvec4 GlossyCoverageHit(vec3 origin, vec3 direction)
 {
-#ifdef GLOSSY_RAY_QUERY
+    uvec4       hit = uvec4(~0u);
     rayQueryEXT query;
-    uvec2       geometry = uvec2(~0u);
-    if (HardwareTraverse(query, origin, direction, 1e20, true, ZEN_RAY_MASK_ALL))
+    if (HardwareTraverse(query, origin, direction, 1e20, true, ZEN_RAY_MASK_ALL)
+        && rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
     {
-        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
-        {
-            geometry = uvec2(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
-                             rayQueryGetIntersectionGeometryIndexEXT(query, true));
-        }
+        hit.xy = uvec2(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
+                       rayQueryGetIntersectionGeometryIndexEXT(query, true));
+        hit.zw = uvec2(rayQueryGetIntersectionPrimitiveIndexEXT(query, true),
+                       packUnorm2x16(rayQueryGetIntersectionBarycentricsEXT(query, true)));
     }
-    return geometry;
-#else
-    float end;
-    hitPayload.material = ~0u;
-    if (HardwareRayInterval(origin, direction, 1e20, end))
-    {
-        hitPayload.skipNormalMap = kGlossyCoverageOnly;
-        ZenTraceRay(sceneAccelerationStructure, 0u, ZEN_RAY_MASK_ALL, 0u, 0u, 0u, origin, 0.0, direction, end, 0);
-    }
-    return hitPayload.material == ~0u ? uvec2(~0u) : hitPayload.reflectedGeometry;
-#endif
+    return hit;
 }
 GIDenoiseGuide GlossySubpixelGuide(GIDenoiseGuide guide, mat2x3 dp, mat2x3 dn, vec2 offset)
 {
@@ -53,134 +42,106 @@ GIDenoiseGuide GlossySubpixelGuide(GIDenoiseGuide guide, mat2x3 dp, mat2x3 dn, v
     guide.normal    = normalize(guide.normal + dn * offset);
     return guide;
 }
-vec4 GlossySubpixelShading(GIDenoiseGuide guide, uint seed, float sky, vec3 centerSky)
+
+struct GlossyCoverageGroup
 {
-    vec3  direction = reflect(-DenoiseView(guide.position), guide.normal);
-    float distance;
-    uvec2 unused;
-    vec4  value  = GlossyTraceRay(guide, direction, seed, true, false, false, distance, unused, 0.0, 0.0);
-    value.rgb   += value.a * sky * (MaterialEnvironment(direction, guide.roughness) - centerSky);
-    return value;
-}
-vec4 GlossyPixelMirror(ivec2 p, GIDenoiseGuide guide, uint seed)
+    vec2  offset;
+    uint  samples;
+    uvec4 hit;
+};
+
+struct GlossyCoverage
+{
+    mat2x3              dp;
+    mat2x3              dn;
+    vec3                centerSky;
+    float               slopeVariance;
+    vec4                sum;
+    uint                count;
+    GlossyCoverageGroup groups[4];
+};
+
+// The compact compute path and the direct overflow/RT paths must integrate the same footprint.
+void GlossyMeasureCoverage(ivec2 p, GIDenoiseGuide guide, out GlossyCoverage result)
 {
     mat2x3 dp, dn;
     GlossyPixelGradient(p, ivec2(1, 0), guide, dp[0], dn[0]);
     GlossyPixelGradient(p, ivec2(0, 1), guide, dp[1], dn[1]);
-    // Curved mirrors reflect divergent points across a 4x4 tile even on the same mesh ID; shade per coverage group.
-    bool       curvedReceiver  = dot(dn[0], dn[0]) + dot(dn[1], dn[1]) > 1e-6;
     const vec2 offsets[4]      = {vec2(-.375, -.125), vec2(.125, -.375), vec2(.375, .125), vec2(-.125, .375)};
     float      sky             = sceneUbo.environment.x * sceneUbo.environment.z * gi.lighting.y;
     vec3       centerDirection = reflect(-DenoiseView(guide.position), guide.normal);
     vec3       centerSky       = MaterialEnvironment(centerDirection, guide.roughness);
-    vec4       sum             = vec4(0);
-    ivec2      base            = ivec2(floor(GlossyCoordinate(vec2(p))));
-    vec4       coarse[4];
-    uvec2      geometries[4];
-    if (!curvedReceiver)
-    {
-        for (uint tap = 0u; tap < 4u; ++tap)
-        {
-            ivec2 q               = clamp(base + ivec2(tap & 1u, tap >> 1u), ivec2(0), ivec2(glossy.extent.xy) - 1);
-            uint  index           = GlossyIndex(q);
-            coarse[tap]           = glossyRaw[index * 2u];
-            GlossyHistory history = glossyCurrent[index];
-            bool          mirror  = history.position.w == guide.identity && unpackUnorm2x16(history.normal.z).x < glossy.control.w;
-            geometries[tap]       = mirror ? floatBitsToUint(glossyRaw[index * 2u + 1u].zw) : uvec2(~0u);
-        }
-    }
-    uvec2 unresolved[4];
-    vec2  firstOffset[4];
-    uint  coverage[4], groupCount = 0u;
+    result.sum                 = vec4(0);
+    result.count               = 0u;
     for (uint i = 0u; i < 4u; ++i)
     {
         GIDenoiseGuide sampleGuide = GlossySubpixelGuide(guide, dp, dn, offsets[i]);
         vec3           direction   = reflect(-DenoiseView(sampleGuide.position), sampleGuide.normal);
-        vec4           value       = vec4(0);
         if (hybrid.reflection.x == 0u)
         {
-            // Specular occlusion alone uses the material-aware shadow mask and transmittance.
-            float distance;
-            uvec2 unused;
-            value = GlossyTraceRay(sampleGuide, direction, seed, true, false, false, distance, unused, 0.0, 0.0);
+            // Shadow transmittance needs the material-aware path at each subpixel.
+            result.groups[result.count++] = GlossyCoverageGroup(offsets[i], 1u, uvec4(~0u));
         }
         else if (dot(sampleGuide.geometric, sampleGuide.geometric) > 0.0)
         {
             vec3  traceDirection = HybridClampReflectionDirection(direction, sampleGuide.geometric);
             vec3  origin         = HybridTraceOrigin(sampleGuide.position, sampleGuide.geometric, 0.0);
-            uvec2 geometry       = GlossyCoverageGeometry(origin, traceDirection);
+            uvec4 hit            = GlossyCoverageHit(origin, traceDirection);
+            uvec2 geometry       = hit.xy;
             if (geometry == uvec2(~0u))
             {
-                value.a = 1.0;
+                // Composition adds the center sky times the escape fraction.
+                result.sum += vec4(sky * (MaterialEnvironment(direction, guide.roughness) - centerSky), 1.0);
             }
             else
             {
-                vec2  fraction   = clamp(GlossyCoordinate(vec2(p) + offsets[i]) - vec2(base), vec2(0), vec2(1));
-                vec3  low        = vec3(1e20);
-                vec3  high       = vec3(-1e20);
-                float weight     = 0.0;
-                uint  matchCount = 0u;
-                if (!curvedReceiver)
+                // Neighboring mirror rays hitting the same mesh can see different parts of a highlight.
+                // Group this pixel's actual hits. Radiance must never select which path shades them.
+                uint group = 0u;
+                while (group < result.count && result.groups[group].hit.xy != geometry)
                 {
-                    for (uint tap = 0u; tap < 4u; ++tap)
-                    {
-                        if (geometries[tap] == geometry)
-                        {
-                            vec2  tent  = mix(vec2(1) - fraction, fraction, vec2(tap & 1u, tap >> 1u));
-                            float w     = max(tent.x * tent.y, 1e-4);
-                            value      += w * coarse[tap];
-                            weight     += w;
-                            low         = min(low, coarse[tap].rgb);
-                            high        = max(high, coarse[tap].rgb);
-                            ++matchCount;
-                        }
-                    }
+                    ++group;
                 }
-                // Coverage alone cannot reconstruct shading detail within one surface, such as a cast shadow,
-                // nor can a single coarse tap represent a multi-pixel reflected gradient.
-                bool shadingEdge = any(greaterThan(high - low, .10 * max(high, vec3(0)) + vec3(.005)));
-                if (matchCount >= 2u && weight > 0.0 && !shadingEdge)
+                if (group == result.count)
                 {
-                    value /= weight;
+                    result.groups[group] = GlossyCoverageGroup(offsets[i], 0u, hit);
+                    ++result.count;
                 }
-                else
-                {
-                    value      = vec4(0);
-                    uint group = 0u;
-                    while (group < groupCount && unresolved[group] != geometry)
-                    {
-                        ++group;
-                    }
-                    if (group == groupCount)
-                    {
-                        unresolved[group]  = geometry;
-                        coverage[group]    = 0u;
-                        firstOffset[group] = offsets[i];
-                        ++groupCount;
-                    }
-                    ++coverage[group];
-                }
+                ++result.groups[group].samples;
             }
         }
-        // Composition adds centerSky times the escape fraction. Preserve each sample's own sky direction.
-        value.rgb += value.a * sky * (MaterialEnvironment(direction, guide.roughness) - centerSky);
-        sum       += value;
     }
+    // A thin foreground object or a hole can intersect only the center ray. Never
+    // assign it the weight of four samples that all hit another reflected surface.
+    if (hybrid.reflection.x != 0u && result.count == 1u && result.groups[0].samples == 4u)
+    {
+        vec3  direction = HybridClampReflectionDirection(centerDirection, guide.geometric);
+        vec3  origin    = HybridTraceOrigin(guide.position, guide.geometric, 0.0);
+        uvec4 center    = GlossyCoverageHit(origin, direction);
+        if (center.xy == result.groups[0].hit.xy)
+        {
+            result.groups[0].offset = vec2(0.0);
+            result.groups[0].hit    = center;
+        }
+    }
+    result.dp        = dp;
+    result.dn        = dn;
+    result.centerSky = centerSky;
     // A single endpoint shades each group. Integrate its unresolved angular footprint
     // when evaluating secondary punctual highlights and the sky seen through dielectrics.
-    vec3  gradientX     = reflect(-DenoiseView(guide.position + dp[0]), normalize(guide.normal + dn[0])) - centerDirection;
-    vec3  gradientY     = reflect(-DenoiseView(guide.position + dp[1]), normalize(guide.normal + dn[1])) - centerDirection;
-    float slopeVariance = (dot(gradientX, gradientX) + dot(gradientY, gradientY)) / 48.0;
-    for (uint group = 0u; group < groupCount; ++group)
+    vec3 gradientX       = reflect(-DenoiseView(guide.position + dp[0]), normalize(guide.normal + dn[0])) - centerDirection;
+    vec3 gradientY       = reflect(-DenoiseView(guide.position + dp[1]), normalize(guide.normal + dn[1])) - centerDirection;
+    result.slopeVariance = (dot(gradientX, gradientX) + dot(gradientY, gradientY)) / 48.0;
+}
+
+GIDenoiseGuide GlossyCoverageGuide(GIDenoiseGuide guide, GlossyCoverage footprint, uint group)
+{
+    GlossyCoverageGroup sampleGroup = footprint.groups[group];
+    GIDenoiseGuide      receiver    = GlossySubpixelGuide(guide, footprint.dp, footprint.dn, sampleGroup.offset);
+    if (hybrid.reflection.x != 0u)
     {
-        // Use one shading sample per reflected surface and weight it by exact subpixel coverage.
-        // A partial group uses a sample that hit that geometry. A fully covered pixel uses its center.
-        vec2           offset       = coverage[group] == 4u ? vec2(0) : firstOffset[group];
-        GIDenoiseGuide sampleGuide  = GlossySubpixelGuide(guide, dp, dn, offset);
-        float          alpha        = guide.roughness * guide.roughness;
-        sampleGuide.roughness       = sqrt(sqrt(min(1.0, alpha * alpha + 0.25 * float(coverage[group]) * slopeVariance)));
-        vec4 value                  = GlossySubpixelShading(sampleGuide, seed, sky, centerSky);
-        sum                        += float(coverage[group]) * value;
+        float alpha        = guide.roughness * guide.roughness;
+        receiver.roughness = sqrt(sqrt(min(1.0, alpha * alpha + 0.25 * float(sampleGroup.samples) * footprint.slopeVariance)));
     }
-    return 0.25 * sum;
+    return receiver;
 }

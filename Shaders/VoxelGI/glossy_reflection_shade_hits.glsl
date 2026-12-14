@@ -48,24 +48,24 @@ void main()
     ivec2 p           = ivec2(0);
     if (item < glossyShadeArgs.w)
     {
-        uint packed = glossyShadeList[item];
-        p           = ivec2(int(packed & 0xffffu), int(packed >> 16u));
-        uint index  = GlossyIndex(p);
-        GlossyPrimaryHitRecord rec = glossyPrimaryHits[index];
-        uint flags  = rec.a.x & 0xffu;
+        uint packed                  = glossyShadeList[item];
+        p                            = ivec2(int(packed & 0xffffu), int(packed >> 16u));
+        uint                   index = GlossyIndex(p);
+        GlossyPrimaryHitRecord rec   = glossyPrimaryHits[index];
+        uint                   flags = rec.a.x & 0xffu;
         {
             {
-                bool  hasPrimary           = (flags & kGlossyHitPrimary) != 0u;
-                bool  hasDirect            = (flags & kGlossyHitDirect) != 0u;
-                bool  residualSky          = (flags & kGlossyHitResidualSky) != 0u;
-                float hitGain              = hybrid.reflection.x != 0u ? gi.volume.w : 0.0;
+                bool  hasPrimary     = (flags & kGlossyHitPrimary) != 0u;
+                bool  hasDirect      = (flags & kGlossyHitDirect) != 0u;
+                bool  residualSky    = (flags & kGlossyHitResidualSky) != 0u;
+                float hitGain        = hybrid.reflection.x != 0u ? gi.volume.w : 0.0;
 
-                ivec2          pixel       = GlossyPixel(p);
-                GIDenoiseGuide guide       = GlossyGuide(pixel);
+                ivec2          pixel = GlossyPixel(p);
+                GIDenoiseGuide guide = GlossyGuide(pixel);
                 vec3           tangent, bitangent;
                 float          aniso =
                     DecodeGBufferAnisotropy(texelFetch(receiverRoughness, pixel, 0), guide.normal, tangent, bitangent);
-                uint           seed  = HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(hybrid.sampling.x));
+                uint seed            = HybridHash(HybridMorton(uvec2(p)) ^ HybridHash(hybrid.sampling.x));
 
                 vec3  primRadiance   = vec3(0.0);
                 vec3  glint          = vec3(0.0);
@@ -80,25 +80,12 @@ void main()
                     {
                         continue;
                     }
-                    uvec4 triangle;
-                    vec2  bary;
-                    vec3  rayDir;
-                    float hitT;
-                    if (pass == 0u)
-                    {
-                        triangle = RayTriangle(rec.a.y, rec.a.x >> 8u, rec.a.z);
-                        bary     = unpackUnorm2x16(rec.a.w);
-                        rayDir   = DecodeGBufferNormal(unpackUnorm2x16(rec.b.x));
-                        hitT     = uintBitsToFloat(rec.b.y);
-                    }
-                    else
-                    {
-                        uvec4 dRec = glossyDirectHits[index];
-                        triangle   = RayTriangle(dRec.y, dRec.x, dRec.z);
-                        bary       = unpackUnorm2x16(dRec.w);
-                        rayDir     = DecodeGBufferNormal(unpackUnorm2x16(rec.b.z));
-                        hitT       = uintBitsToFloat(rec.b.w);
-                    }
+                    uvec4 record           = GlossyRecordedHit(rec, index, pass == 1u);
+                    uvec4 triangle         = RayTriangle(record.x, record.y, record.z);
+                    vec2  bary             = unpackUnorm2x16(record.w);
+                    vec3  sampledDirection = GlossyRecordedDirection(rec, guide, pass == 1u);
+                    vec3  rayDir           = HybridClampReflectionDirection(sampledDirection, guide.geometric);
+                    float hitT             = uintBitsToFloat(pass == 0u ? rec.b.z : rec.b.w);
 
                     if (GlossyHitMayContinue(triangle.z))
                     {
@@ -142,16 +129,16 @@ void main()
                     float cosTheta1         = clamp(dot(normal, -rayDir), 0.0, 1.0);
                     vec3  emission;
                     vec4  f0Roughness;
-                    vec3  reflectance = RayHitReflectance(hit, cosTheta1, emission, f0Roughness);
-                    bool  hasSpec     = any(greaterThan(f0Roughness.rgb, vec3(0.0)));
+                    vec3  reflectance     = RayHitReflectance(hit, cosTheta1, emission, f0Roughness);
+                    bool  hasSpec         = any(greaterThan(f0Roughness.rgb, vec3(0.0)));
 
-                    bool  evalLights       = false;
-                    uint  lightSeed        = 0u;
-                    vec3  cachedDirect     = vec3(0.0);
-                    vec3  diffuse          = vec3(0.0);
-                    vec3  glossyIrradiance = vec3(0.0);
-                    vec3  specResponse     = vec3(0.0);
-                    vec3  specNormal       = normal;
+                    bool evalLights       = false;
+                    uint lightSeed        = 0u;
+                    vec3 cachedDirect     = vec3(0.0);
+                    vec3 diffuse          = vec3(0.0);
+                    vec3 glossyIrradiance = vec3(0.0);
+                    vec3 specResponse     = vec3(0.0);
+                    vec3 specNormal       = normal;
 
                     if (pass == 0u)
                     {
@@ -162,7 +149,7 @@ void main()
                         }
 
                         float effRough    = GlossyEffectiveRoughness(guide.roughness, aniso);
-                        float sampleRough = GlossyObservationRoughness(guide, rayDir, aniso, tangent, bitangent);
+                        float sampleRough = GlossyObservationRoughness(guide, sampledDirection, aniso, tangent, bitangent);
                         uint  footprint   = packUnorm4x8(vec4(0, 0, effRough, sampleRough));
                         uint  lightFlags  = GlossyReceiver(guide, aniso) ? kGlossyPairedDirect : kGlossySampleLocalLights;
                         uint roughFlags = kGlossySampledRough | lightFlags | footprint | (residualSky ? kGlossyResidualSky : 0u)
@@ -181,13 +168,13 @@ void main()
                                 specNormal   = lenSq > 1e-12 ? lifted * inversesqrt(lenSq) : hit.normal;
                                 nv           = 1e-3;
                             }
-                            vec2  brdf        = textureLod(secondaryBRDFMap, vec2(min(nv, 1.0), f0Roughness.a), 0.0).rg;
-                            vec3  single      = f0Roughness.rgb * brdf.x + brdf.y;
-                            float escaped     = max(1.0 - brdf.x - brdf.y, 0.0);
-                            vec3  average     = f0Roughness.rgb + (vec3(1.0) - f0Roughness.rgb) / 21.0;
-                            specResponse      = clamp(single + escaped * single * average
-                                                          / max(vec3(1.0) - average * escaped, vec3(1e-6)),
-                                                      vec3(0.0), vec3(1.0));
+                            vec2  brdf    = textureLod(secondaryBRDFMap, vec2(min(nv, 1.0), f0Roughness.a), 0.0).rg;
+                            vec3  single  = f0Roughness.rgb * brdf.x + brdf.y;
+                            float escaped = max(1.0 - brdf.x - brdf.y, 0.0);
+                            vec3  average = f0Roughness.rgb + (vec3(1.0) - f0Roughness.rgb) / 21.0;
+                            specResponse =
+                                clamp(single + escaped * single * average / max(vec3(1.0) - average * escaped, vec3(1e-6)),
+                                      vec3(0.0), vec3(1.0));
                             float maxResponse = max(specResponse.r, max(specResponse.g, specResponse.b));
                             bool  returnLobe  = (roughFlags & kGlossyReturnLobe) != 0u
                                              && HIT_MAT_FIELD(hit.triangle.z, surfaceProperties).y != 2.0;
@@ -202,9 +189,8 @@ void main()
                         bool includeDirect = localResponse || any(greaterThan(reflectance, vec3(0.0)));
                         uint worldSampledSlot;
                         bool worldFound, worldUsable;
-                        glossyIrradiance =
-                            WorldLookup(hit.position, hit.normal, normal, false, WorldFeedbackSelection(seed), includeDirect,
-                                        worldFound, worldUsable, worldSampledSlot);
+                        glossyIrradiance = WorldLookup(hit.position, hit.normal, normal, false, WorldFeedbackSelection(seed),
+                                                       includeDirect, worldFound, worldUsable, worldSampledSlot);
                         if (includeDirect)
                         {
                             if (!worldUsable)
@@ -291,8 +277,8 @@ void main()
                                     {
                                         float safeRough = GlossyResidualSkySafeRoughness(direction, guide.roughness);
                                         float safeLod   = safeRough * float(textureQueryLevels(coneEnvironmentMap) - 1);
-                                        envSpec         = specResponse * sky
-                                                        * textureLod(coneEnvironmentMap, cubeDirection, safeLod).rgb;
+                                        envSpec =
+                                            specResponse * sky * textureLod(coneEnvironmentMap, cubeDirection, safeLod).rgb;
                                     }
                                 }
                                 else if (sky > 0.0)
@@ -306,9 +292,9 @@ void main()
                                 if (dot(envSpec, vec3(0.2126, 0.7152, 0.0722)) > 1e-4
                                     || (inSourceTile && any(greaterThan(glossyIrradiance, vec3(1e-4)))))
                                 {
-                                    vec3 origin = HybridTraceOrigin(hit.position, hit.normal, 0.0);
-                                    skyT        = HardwareRayTransmittance(origin, direction, 1e20);
-                                    radiance   += envSpec * skyT;
+                                    vec3 origin  = HybridTraceOrigin(hit.position, hit.normal, 0.0);
+                                    skyT         = HardwareRayTransmittance(origin, direction, 1e20);
+                                    radiance    += envSpec * skyT;
                                 }
                                 vec3 occluded = max(vec3(1.0) - skyT, vec3(0.0));
                                 if (any(greaterThan(occluded, vec3(0.0))))
@@ -335,31 +321,5 @@ void main()
         }
     }
 
-    // Compact rare mirror / second-bounce / cache-miss / transmissive cells with subgroup ballot (zero barriers).
-    uvec4 bounceBallot = subgroupBallot(needsBounce);
-    uint  bounceCount  = subgroupBallotBitCount(bounceBallot);
-    if (bounceCount > 0u)
-    {
-        uint bounceBase = 0u;
-        if (subgroupElect())
-        {
-            bounceBase    = atomicAdd(glossyBounceArgs.w, bounceCount);
-            uint newTotal = bounceBase + bounceCount;
-            if (glossy.projection.w > 0.5)
-            {
-                atomicMax(glossyBounceArgs.x, (newTotal + 31u) >> 5u);
-            }
-            else
-            {
-                atomicMax(glossyBounceArgs.x, min(newTotal, 256u));
-                atomicMax(glossyBounceArgs.y, (newTotal + 255u) >> 8u);
-            }
-        }
-        bounceBase = subgroupBroadcastFirst(bounceBase);
-        if (needsBounce)
-        {
-            uint slot              = bounceBase + subgroupBallotExclusiveBitCount(bounceBallot);
-            glossyBounceList[slot] = uint(p.x) | (uint(p.y) << 16u);
-        }
-    }
+    GlossyQueueBounce(p, needsBounce);
 }

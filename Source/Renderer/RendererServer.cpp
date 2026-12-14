@@ -6,6 +6,7 @@
 #include "ZenRender/Features/SceneShadowRenderer.h"
 #include "ZenRender/Features/SkyboxRenderer.h"
 #include "ZenRender/Features/DeferredLightingRenderer.h"
+#include "ZenRender/Features/LightingFeature.h"
 #include "ZenRender/Features/GI/HybridGIRenderer.h"
 #include "ZenRender/Features/GI/ComputeVoxelizer.h"
 #include "ZenRender/Runtime/RenderDevice.h"
@@ -311,7 +312,11 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
     {
         if (renderScene || presentation || overlay)
         {
-            const SceneSelection    selection{renderScene ? m_pScene : nullptr, m_debug};
+            SceneSelection selection{renderScene ? m_pScene : nullptr, m_debug};
+            if (selection.UsesLighting() && view.CoversColorTarget())
+            {
+                selection.forwardTarget = LightingFeature::UsesForwardTarget(*m_lighting, *selection.scene);
+            }
             const ScenePresentation output{presentation, overlay};
             const LightingResources lighting{*m_lighting, m_status.gpuCulling, lightingRecorded};
             const ShadowResources   shadows{*m_shadows, shadowsRecorded};

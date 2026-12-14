@@ -23,6 +23,7 @@ struct LightingFeature final : RenderFeature
     static RenderFeatureType Type();
     bool                     Build(RenderBuild& build) override;
 
+    static bool         UsesForwardTarget(const DeferredLightingRenderer& state, const SceneResources& scene);
     static LightingPath Shade(RenderGraph&              graph,
                               DeferredLightingRenderer& state,
                               const SceneResources&     scene,
@@ -30,7 +31,8 @@ struct LightingFeature final : RenderFeature
                               const GBufferTextures&    surfaces,
                               const LightingSources&    sources,
                               RDGTexture                color,
-                              bool                      skyVisible = true);
+                              bool                      skyVisible    = true,
+                              std::optional<bool>       forwardTarget = std::nullopt);
 
 private:
     static RDGTexture BuildLightVisibility(RenderGraph&                    graph,

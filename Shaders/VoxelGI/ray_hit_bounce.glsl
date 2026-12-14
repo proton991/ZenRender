@@ -10,7 +10,8 @@ vec3 RayHitBounceReflectance(HybridRayResult hit,
     float nDotV       = dot(normal, view);
     vec3  reflectance = RayHitReflectance(hit, clamp(nDotV, 0.0, 1.0), emission, f0Roughness);
     cacheNormal       = vec4(normal, 1.0);
-    if (giCache.grid.z > 0.0 && nDotV > 0.0)
+    // The split-sum bias term would reflect light even with zero F0 on unlit geometry.
+    if (giCache.grid.z > 0.0 && nDotV > 0.0 && HIT_MAT_FIELD(hit.triangle.z, materialProperties).y <= 0.5)
     {
         // Fdez-Aguera multiscattering split-sum integral preserves energy on rough secondary bounces.
         vec2  brdf     = textureLod(secondaryBRDFMap, vec2(min(nDotV, 1.0), f0Roughness.a), 0.0).rg;

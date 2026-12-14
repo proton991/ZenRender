@@ -80,14 +80,21 @@ void CombineRoughReceiverSamples(ivec2 pixel, GIDenoiseGuide guide, vec3 directi
         // Effective sample size of the weighted radiance observations. In a uniform dark
         // field use geometric sample count. A rare high-energy path reduces the count.
         float count = GlossyEffectiveSampleCount(moments);
-        // Compare evidence in units of one ordinary probe batch. A second independent
-        // batch establishes reproducibility before the fine estimate replaces missing mass.
-        float confidence = clamp(count / float(ZEN_SCREEN_PROBE_RAYS) - 1.0, 0.0, 1.0);
-        float fineWeight = (1.0 - support) * moments.x * confidence;
+        // Effective sample count is invariant to scaling all weights. A small surviving
+        // part of a neighbor's footprint must not count as its entire history here.
+        float coverage   = min(moments.x, 1.0);
+        // The probe already supplies a batch. Only the fraction of independent
+        // observations in excess of that batch adds directional information.
+        float effective  = coverage * count;
+        float confidence = max(effective - float(ZEN_SCREEN_PROBE_RAYS), 0.0) / max(effective, 1.0);
+        float fineWeight = (1.0 - support) * coverage * confidence;
         if (fineWeight > 0.0)
         {
-            value    = (support * value + (fineWeight / moments.x) * sum) / (support + fineWeight);
-            support += fineWeight;
+            // The probe already estimates the whole lobe. Replace only the part covered
+            // by independent rays, even when the original probe mass was very small.
+            vec4 fine = sum / moments.x;
+            value     = support > 0.0 ? mix(value, fine, fineWeight) : fine;
+            support  += fineWeight;
         }
     }
 }
@@ -114,6 +121,10 @@ bool ResolveProbeReflection(ivec2          pixel,
     float window     = ProbeHistoryLimit();
     float survival   = (1.0 - 1.0 / window)
                      * (stationary && guide.roughness >= kProbeSpecularMinRoughness ? 1.0 : 1.0 - independentlyReprojected);
+    // Sparse probes can miss a small receiver for longer than the history window.
+    // With an unchanged view, surface and lighting, a miss supplies no new observation.
+    // Keep the validated sample and its mass until we can update it.
+    bool retain = stationary && (glossy.extent.z & 3u) == 1u && support == 0.0;
     vec2  previousPixel;
     if (eligible && (screenProbe.gatherFlags & 2u) != 0u && survival != 0.0
         && ReprojectProbePixel(pixel, guide.position, extent, previousPixel))
@@ -135,6 +146,7 @@ bool ResolveProbeReflection(ivec2          pixel,
         }
         vec4  low           = vec4(1e30);
         vec4  high          = vec4(-1e30);
+        float covered       = 0.0;
         float currentWeight = weight;
         bool  complete      = !stationary;
         // Visit the 4 inner bilinear taps FIRST so any failed inner tap immediately aborts all 8 outer taps.
@@ -143,6 +155,7 @@ bool ResolveProbeReflection(ivec2          pixel,
             ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1),
             ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(2, 0),
             ivec2(-1, 1), ivec2(2, 1), ivec2(0, 2), ivec2(1, 2));
+        int validTaps = 0;
         int tapCount = stationary ? 1 : 12;
         for (int tap = 0; tap < tapCount; ++tap)
         {
@@ -215,7 +228,7 @@ bool ResolveProbeReflection(ivec2          pixel,
             uint  oldRoughness = bitfieldExtract(meta.x, 16, 8);
             uint  oldMissed    = meta.x >> 24u;
             if (oldRoughness == 0u || abs(float(oldRoughness) - roughness255) > roughTol255
-                || (support == 0.0 && float(oldMissed + 1u) >= window))
+                || (!retain && support == 0.0 && float(oldMissed + 1u) >= window))
             {
                 complete = false;
                 continue;
@@ -227,7 +240,9 @@ bool ResolveProbeReflection(ivec2          pixel,
                 float angular      = exp2(-(1.0 - clamp(dot(direction, oldDirection), 0.0, 1.0)) * (invAlpha4 * 1.44269504));
                 vec2  spatial      = mix(vec2(1.0) - fraction, fraction, vec2(offset));
                 float area         = spatial.x * spatial.y * plane;
-                float w            = area * angular * survival * exp2(unpackHalf2x16(meta.x).x);
+                float w            = area * (retain ? 1.0 : angular * survival) * exp2(unpackHalf2x16(meta.x).x);
+                ++validTaps;
+                covered           += area;
                 sum               += w * radiance;
                 weight            += w;
                 low                = min(low, radiance);
@@ -236,6 +251,34 @@ bool ResolveProbeReflection(ivec2          pixel,
                 {
                     missed = max(missed, oldMissed + 1u);
                 }
+            }
+        }
+        // A sliver of a mature history can overwhelm even a valid current observation.
+        // Test projected area before comparing the two observation masses.
+        if (!stationary && covered < kProbeHistoryMinCoverage)
+        {
+            weight = currentWeight;
+            sum    = currentWeight * value;
+        }
+        else if (!stationary && currentWeight > 0.0 && weight > currentWeight)
+        {
+            // Repeated observations of mass m with retention t accumulate old mass
+            // m*t/(1-t). A window with less than one full observation can only
+            // transfer the fraction it represents, even on a matching surface.
+            float capacity = window * currentWeight;
+            float transfer = min(covered, 1.0) * survival;
+            float retained = transfer * min(capacity, 1.0);
+            float steady   = currentWeight * retained / (1.0 - retained);
+            // Sub-ray observations benefit from a longer history only inside a
+            // complete bilinear footprint. At a silhouette that would amplify a
+            // single surviving neighbor beyond the steady mass of the receiver.
+            float rayCoverage = min(capacity * float(ZEN_SCREEN_PROBE_RAYS), 1.0);
+            float bound       = validTaps == 4 ? mix(capacity * transfer * rayCoverage, steady, rayCoverage) : steady;
+            float previous    = weight - currentWeight;
+            if (previous > bound)
+            {
+                sum    = mix(currentWeight * value, sum, bound / previous);
+                weight = currentWeight + bound;
             }
         }
         if (complete && weight > currentWeight)

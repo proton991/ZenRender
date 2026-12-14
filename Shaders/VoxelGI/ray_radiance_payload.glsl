@@ -12,6 +12,15 @@ const uint kGlossyPairedDirect      = 4096u; // Split local specular between thi
 const uint kGlossyMirrorEndpoint    = 4u;
 const uint kGlossyCoverageOnly      = 128u;
 const uint kGlossyReturnLobe        = 64u;
+// At this coverage the compact mirror shader uses the normalized cache alone.
+const float kGlossyFullCacheSupport = 0.85;
+// A filtered bounce seen through a mirror stores the solid-angle equivalent
+// roughness in bits 16..23 for both environment and surface filtering.
+const uint kGlossyFilteredBounce = 8192u;
+uint GlossyFilteredBounceFlags(float footprintRoughness)
+{
+    return kGlossySampledRough | kGlossyDirectCone | kGlossyFilteredBounce | packUnorm4x8(vec4(0, 0, footprintRoughness, 0));
+}
 struct HybridRadiancePayload
 {
     // Raygen consumes shaded radiance and the geometry used for reservoir reuse.

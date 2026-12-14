@@ -1,14 +1,13 @@
-// One path per screen tile. Only the trace and shade stages of that path access this record.
+// One path per screen tile. Each bounce reads the previous vertex and writes its continuation.
 struct WorldPath
 {
     vec4  origin; // Unoffset previous vertex and packed geometric normal
     vec4  ray;    // Direction and inverse pi*PDF of the previous sample
     uvec4 state;  // Previous slot, shading normal, cumulative albedo luminance, path status
-    uvec4 hit;    // Recorded instance, geometry, primitive and barycentrics
 };
 #ifdef WORLD_PATH_START
 layout(std430, set = 1, binding = 113) writeonly buffer WorldCachePaths
-#elif defined(WORLD_PATH_READ)
+#elif defined(WORLD_CACHE_FINAL)
 layout(std430, set = 1, binding = 113) readonly buffer WorldCachePaths
 #else
 layout(std430, set = 1, binding = 113) buffer WorldCachePaths
@@ -17,7 +16,7 @@ layout(std430, set = 1, binding = 113) buffer WorldCachePaths
     WorldPath paths[];
 };
 const uint kDead = 0u, kMaterial = 1u, kTerminal = 2u, kIncludesReceiver = 3u, kSuffixContinue = 4u;
-#if defined(WORLD_PATH_SEGMENTS) || defined(WORLD_PATH_START)
+#ifdef WORLD_PATH_SEGMENTS
 // Compact per-bounce record for in-frame backward multi-bounce propagation (32 bytes).
 // a: slot, packed ray direction, ray inverse pi*PDF (FP32), packed half2(carryFactor, prevCos)
 // b: packed RGBE baseRadiance, skyIncoming, carryReflectance, flags (active, carry, direct sky escape)
@@ -26,18 +25,16 @@ struct WorldSegment
     uvec4 a;
     uvec4 b;
 };
-#    ifdef WORLD_PATH_START
-layout(std430, set = 1, binding = 114) writeonly buffer WorldCacheSegments
+#    ifdef WORLD_CACHE_FINAL
+layout(std430, set = 1, binding = 114) readonly buffer WorldCacheSegments
 #    else
-layout(std430, set = 1, binding = 114) buffer WorldCacheSegments
+layout(std430, set = 1, binding = 114) writeonly buffer WorldCacheSegments
 #    endif
 {
     WorldSegment segments[];
 };
 const uint kWorldSegmentActive = 1u, kWorldSegmentCarry = 2u, kWorldSegmentDirectSky = 4u;
-#endif
-#ifdef WORLD_PATH_SEGMENTS
-uint WorldPackRGBE(vec3 value)
+uint       WorldPackRGBE(vec3 value)
 {
     uint encoded = 0u;
     if (!any(isnan(value)) && !any(isinf(value)))

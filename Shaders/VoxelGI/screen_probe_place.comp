@@ -51,11 +51,12 @@ void               ProbeLoadBaseSupport(uint firstTile, uint lane)
         supportPixels[lane] = ProbeProject(base.position.xyz, screenProbe.projectionView);
     }
 }
-float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDeficit)
+float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDeficit, out bool uncovered)
 {
     // Measure the weight and centroid of the base receiver grid here. On a fully
     // covered regular grid the tent weights sum to one and its centroid is zero.
     vec2  receiver     = vec2(candidate.source.yz) + .5;
+    uncovered          = true;
     float support      = 0.0;
     vec2  moment       = vec2(0);
     float pointSupport = 0.0;
@@ -67,6 +68,14 @@ float ProbeBaseSupport(ScreenProbe candidate, uint owner, out float creaseDefici
         if (base.source.w == candidate.source.w && base.position.w != 0.0)
         {
             vec2  offset  = (supportPixels[i] - receiver) / float(screenProbe.spacing);
+            // The diffuse gather reaches two cells and can accept adjacent facets.
+            // A poor plane-fit score alone does not mean this receiver has no light.
+            if (uncovered && all(lessThan(abs(offset), vec2(2.0))))
+            {
+                uncovered = ProbeGatherAgreement(candidate.position.xyz, candidate.normal.xyz, base.position.xyz,
+                                                 base.normal.xyz, false)
+                         == 0.0;
+            }
             vec2  tent    = max(vec2(1) - abs(offset), vec2(0));
             float weight  = tent.x * tent.y * ProbePlaneWeight(candidate.position.xyz, candidate.normal.xyz, base);
             support      += weight;
@@ -159,10 +168,11 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
         }
     }
     candidates[lane]    = candidate;
+    bool  uncovered     = false;
     float creaseDeficit = 0.0;
-    deficits[lane]      = candidate.position.w != 0.0
-                            ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile, creaseDeficit), 0.0, 1.0)
-                            : 0.0;
+    deficits[lane] = candidate.position.w != 0.0
+                       ? clamp(1.0 - ProbeBaseSupport(candidate, lane / candidatesPerTile, creaseDeficit, uncovered), 0.0, 1.0)
+                       : 0.0;
     deficits[lane]      = max(deficits[lane], creaseDeficit);
     barrier();
     float gain = 0.0;
@@ -180,9 +190,10 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
             }
         }
     }
-    // A crease needs a sample on the contact even when the ordinary coplanar footprint
-    // would favour the middle of the face. Once a base probe covers it, use this slot elsewhere.
-    gains[lane]   = mix(gain, float(count), creaseDeficit);
+    // Each candidate can score at most count. Prioritize receivers with no
+    // compatible base, preserving the contact and area ranking within each group.
+    float score   = mix(gain, float(count), creaseDeficit);
+    gains[lane]   = uncovered ? float(count) + score : score;
     winners[lane] = lane;
     barrier();
     for (uint stride = 32u; stride != 0u; stride /= 2u)

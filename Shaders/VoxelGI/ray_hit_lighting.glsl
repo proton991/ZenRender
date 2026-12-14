@@ -119,14 +119,55 @@ vec3 RayHitNormal(HybridRayResult hit, vec3 weights)
     return normal;
 }
 
+#    if defined(NATIVE_GLOSSY_CACHE) && (defined(HYBRID_CLOSEST_HIT) || defined(GLOSSY_RAY_QUERY)) \
+        && !defined(HYBRID_ABLATE_MATERIAL)
+// Each sampled GGX reflection represents solid angle 1/(N pdf) = 4 pi roughness^4.
+// Project an equal-area square orthogonal to the ray onto the textured triangle.
+vec4 RayHitFilteredBaseColor(uint nodeIndex, uvec3 v, vec3 weights, MaterialTextureData tex)
+{
+    int   set         = int(tex.properties.y);
+    vec2  a           = RaySurfaceUV(v, vec3(1, 0, 0), set);
+    vec2  b           = RaySurfaceUV(v, vec3(0, 1, 0), set);
+    vec2  c           = RaySurfaceUV(v, vec3(0, 0, 1), set);
+    vec2  uv          = a * weights.x + b * weights.y + c * weights.z;
+    vec2  transformed = vec2(dot(tex.transform.row0.xyz, vec3(uv, 1)), dot(tex.transform.row1.xyz, vec3(uv, 1)));
+    mat2  transform   = transpose(mat2(tex.transform.row0.xy, tex.transform.row1.xy));
+    mat3  model       = mat3(nodesData[nodeIndex].modelMatrix);
+    vec3  origin      = vertices[v.x].position.xyz;
+    vec3  edgeB       = model * (vertices[v.y].position.xyz - origin);
+    vec3  edgeC       = model * (vertices[v.z].position.xyz - origin);
+    mat3  worldToRay  = transpose(HybridBasis(RAY_WORLD_DIRECTION));
+    mat2  projected   = mat2((worldToRay * edgeB).xy, (worldToRay * edgeC).xy);
+    float roughness   = unpackUnorm4x8(hitPayload.skipNormalMap).z;
+    float width       = sqrt(4.0 * HYBRID_PI) * roughness * roughness * RAY_HIT_T;
+    mat2  gradients   = mat2(0);
+    if (determinant(projected) != 0.0)
+    {
+        gradients = transform * mat2(b - a, c - a) * inverse(projected) * width;
+    }
+    return textureGrad(
+        sampler2D(uTexture2DHeap[nonuniformEXT(int(tex.properties.x))], uSamplerHeap[nonuniformEXT(int(tex.transform.row0.w))]),
+        transformed, gradients[0], gradients[1]);
+}
+#    endif
+
 // Decode reflection lobes directly from MaterialBuffer or RayHitMaterials without copying Material to the local stack.
 vec3 RayHitReflectance(HybridRayResult hit, float cosTheta1, out vec3 emission, out vec4 f0Roughness)
 {
-    uint  matIndex        = hit.triangle.z;
+    uint matIndex = hit.triangle.z;
+    vec4 matProp  = HIT_MAT_FIELD(matIndex, materialProperties);
+    // Coverage has already selected this surface. Its unlit display color is
+    // camera-visible, but supplies neither emission nor a scattering lobe to GI.
+    if (matProp.y > 0.5)
+    {
+        emission    = vec3(0.0);
+        f0Roughness = vec4(0.0, 0.0, 0.0, 1.0);
+        return vec3(0.0);
+    }
+
     uvec3 vertexIndices   = RayVertexIndices(hit.triangle);
     vec3  weights         = vec3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
     vec4  surfProp        = HIT_MAT_FIELD(matIndex, surfaceProperties);
-    vec4  matProp         = HIT_MAT_FIELD(matIndex, materialProperties);
     vec4  textureSampling = HIT_MAT_FIELD(matIndex, textureSampling);
     vec2  sampling        = textureSampling.xy;
     bool  hasExtraTex     = RayHitHasExtraTextures(matIndex);
@@ -142,7 +183,7 @@ vec3 RayHitReflectance(HybridRayResult hit, float cosTheta1, out vec3 emission, 
 
     // Sample the bound extension maps through one texture instruction. This keeps the
     // sampler/atlas arithmetic out of every individual material lobe.
-    if (matProp.y <= 0.5 && hasExtraTex)
+    if (hasExtraTex)
     {
         const uint reflectanceSlots = (1u << 0u) | (1u << 1u) | (1u << 4u) | (1u << 5u) | (1u << 7u) | (1u << 8u) | (1u << 9u)
                                     | (1u << 11u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) | (1u << 16u);
@@ -179,15 +220,28 @@ vec3 RayHitReflectance(HybridRayResult hit, float cosTheta1, out vec3 emission, 
     vec4 colorA = LoadRayHitVertexColor(vertexIndices.x);
     vec4 color  = colorA + (LoadRayHitVertexColor(vertexIndices.y) - colorA) * hit.barycentrics.x
                 + (LoadRayHitVertexColor(vertexIndices.z) - colorA) * hit.barycentrics.y;
-    vec3  albedo;
-    vec3  f0;
-    float roughness;
-    float metal    = 0.0;
-    bool  specMode = surfProp.w > 0.5;
+    vec3                f0;
+    float               roughness;
+    float               metal    = 0.0;
+    bool                specMode = surfProp.w > 0.5;
+    MaterialTextureData baseTex  = LoadRayHitMaterialTexture(matIndex, 0u);
+    vec4                baseSample;
+#    if defined(NATIVE_GLOSSY_CACHE) && (defined(HYBRID_CLOSEST_HIT) || defined(GLOSSY_RAY_QUERY)) \
+        && !defined(HYBRID_ABLATE_MATERIAL)
+    // Atlas pages have only one physical level and use quantized region coordinates.
+    if ((hitPayload.skipNormalMap & kGlossyFilteredBounce) != 0u && int(baseTex.properties.x) >= 0
+        && baseTex.transform.atlasRegion.z == 0u)
+    {
+        baseSample = RayHitFilteredBaseColor(hit.triangle.y, vertexIndices, weights, baseTex);
+    }
+    else
+#    endif
+    {
+        baseSample = RayHitTexture(vertexIndices, weights, baseTex, sampling);
+    }
+    vec3 albedo = LoadRayHitBaseColorFactor(matIndex, specMode).rgb * color.rgb * baseSample.rgb;
     if (specMode)
     {
-        albedo         = LoadRayHitBaseColorFactor(matIndex, true).rgb * color.rgb
-                       * RayHitTexture(vertexIndices, weights, LoadRayHitMaterialTexture(matIndex, 0u), sampling).rgb;
         vec4 specGloss = RayHitTexture(vertexIndices, weights, LoadRayHitMaterialTexture(matIndex, 1u), sampling);
         vec4 specRough = MaterialSpecularRoughness(LoadRayHitSpecularGlossiness(matIndex), specGloss);
         f0             = specRough.rgb;
@@ -195,8 +249,6 @@ vec3 RayHitReflectance(HybridRayResult hit, float cosTheta1, out vec3 emission, 
     }
     else
     {
-        albedo        = LoadRayHitBaseColorFactor(matIndex, false).rgb * color.rgb
-                      * RayHitTexture(vertexIndices, weights, LoadRayHitMaterialTexture(matIndex, 0u), sampling).rgb;
         vec2 mr       = RayHitTexture(vertexIndices, weights, LoadRayHitMaterialTexture(matIndex, 1u), sampling).gb;
         vec2 factors  = LoadRayHitMetallicRoughnessFactors(matIndex);
         metal         = clamp(factors.x * mr.y, 0.0, 1.0);
@@ -208,15 +260,6 @@ vec3 RayHitReflectance(HybridRayResult hit, float cosTheta1, out vec3 emission, 
         vec3  specCol = specularColorIor.rgb;
         vec3  baseF0  = min(vec3(dielF0) * specCol, vec3(1.0)) * specW;
         f0            = mix(baseF0, clamp(albedo, vec3(0.0), vec3(1.0)), metal);
-    }
-
-    // KHR_materials_unlit: self-illuminated base color with zero diffuse/specular reflection.
-    if (matProp.y > 0.5)
-    {
-        bool frontFace = matProp.z > 0.5 || dot(RayGeometricNormal(hit.triangle), hit.normal) >= 0.0;
-        emission       = frontFace ? albedo : vec3(0.0);
-        f0Roughness    = vec4(0.0, 0.0, 0.0, 1.0);
-        return vec3(0.0);
     }
 
     float transmission = sheenColorTransmission.w;
@@ -462,7 +505,23 @@ vec3 HardwareHitRadiance(HybridRayResult hit, uint seed)
     }
 #            elif defined(NATIVE_GLOSSY_CACHE)
     vec3 glossyIrradiance = vec3(0), directIrradiance = vec3(0);
-    if (!mirror)
+    if ((hitPayload.skipNormalMap & kGlossyFilteredBounce) != 0u)
+    {
+        // This terminal stratum has no per-pixel history. A single raw cache cell
+        // would change the whole reflection each time that cell receives a new path.
+        vec4 field = WorldLookupFiltered(hit.position, hit.normal, normal, true, 0.0, true, directIrradiance);
+        if (field.a > 0.0)
+        {
+            glossyIrradiance  = field.rgb / field.a;
+            directIrradiance /= field.a;
+        }
+        else
+        {
+            directIrradiance = WorldMissDiffuse(hit, normal, seed);
+        }
+        diffuse = glossyIrradiance + directIrradiance;
+    }
+    else if (!mirror)
     {
         bool separateDirect =
             (hitPayload.skipNormalMap & (kGlossyPairedDirect | kGlossySampleLocalLights | kGlossyDirectCone)) != 0u;

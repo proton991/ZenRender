@@ -403,6 +403,45 @@ float ProbePlaneAgreement(vec3 position, vec3 normal, vec3 anchor, vec3 anchorNo
     float eighth = fourth * fourth;
     return (eighth * eighth) * exp2(-ratio);
 }
+// Adjacent facets can turn about an unknown axis within a probe cell. Bound the
+// projected change of normal by |delta| * |n0 - n1|. Projecting only along the
+// observed chord made support collapse when the chord ran parallel to a crease.
+// A uniform offset in this interval has variance span²/3. Parallel planes keep
+// their original tolerance.
+float ProbeGatherAgreement(vec3 position, vec3 normal, vec3 anchor, vec3 anchorNormal, bool specular)
+{
+    float cosine = dot(normal, anchorNormal);
+    if (cosine <= 0.0)
+    {
+        return 0.0;
+    }
+    vec3  delta      = position - anchor;
+    float minimum    = screenProbe.control.x * .00002;
+    float tolerance2 = max(minimum * minimum, dot(delta, delta) * .0016);
+    float offset     = dot(delta, normal + anchorNormal);
+    float span2      = max(0.0, (2.0 - 2.0 * cosine) * dot(delta, delta));
+    float variance   = (2.0 + 2.0 * cosine) * tolerance2 + span2 / 3.0;
+    float ratio      = offset * offset / variance;
+    // Diffuse interpolation can span a crease but must stay inside its extent.
+    // Reflections instead need close angular agreement. A normal rotation turns
+    // a mirror ray by twice the angle, so its small-angle squared error is 4x.
+    float cosine2 = cosine * cosine;
+    float angular = cosine2 * cosine2;
+    if (specular)
+    {
+        // tan²(theta/2) is approximately theta²/4. The extra exp(-6 theta²)
+        // matches the small-angle falloff of cos^16 together with the diffuse
+        // weight, without underflowing at nearly perpendicular facets.
+        float slope2 = max(1.0 - cosine, 0.0) / (1.0 + cosine);
+        angular     *= exp2(-24.0 * 1.44269504 * slope2);
+    }
+    else
+    {
+        float outside = 0.5 * max(abs(offset) - sqrt(span2), 0.0);
+        ratio         = max(ratio, outside * outside / tolerance2);
+    }
+    return ratio > 24.0 ? 0.0 : angular * exp2(-ratio);
+}
 float ProbePlaneWeight(vec3 position, vec3 normal, ScreenProbe probe)
 {
     return float(probe.position.w != 0.0) * ProbePlaneAgreement(position, normal, probe.position.xyz, probe.normal.xyz);
@@ -494,11 +533,11 @@ float ProbeHitAngleStrength(ScreenProbe probe, float observedFrames)
 {
     return 1.0 - smoothstep(16.0, 64.0, observedFrames);
 }
-// The frames of history a probe's rays build on, which drive the cold ray layout (screen_probe_trace.glsl). The
-// proposal stores them in the top byte of the first light word; the light indices use the low 24 bits.
+// The first light word reserves its high byte for completed observations. Fractional
+// inherited mass cannot advance the cold sequence to the next Sobol sample.
 uint ProbePackColdAge(float age)
 {
-    return uint(ceil(clamp(age, 0.0, 255.0))) << 24u;
+    return uint(clamp(age, 0.0, 255.0)) << 24u;
 }
 #    ifdef SCREEN_CDF_READ
 uint ProbeScheduledBatches(uint index)
