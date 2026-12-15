@@ -38,3 +38,31 @@ bool ReprojectProbePixel(ivec2 pixel, vec3 position, ivec2 extent, out vec2 prev
     }
     return valid;
 }
+
+// 5-tap Jimenez bilinear Catmull-Rom: algebraically identical to the 12-tap corner-less
+// Catmull-Rom kernel while issuing only 5 hardware bilinear textureLod() fetches instead of 12 texelFetch().
+vec4 ProbeHistoryCubic5Tap(sampler2D history, ivec2 base, vec2 fraction, vec2 invExtent)
+{
+    vec4  wx      = CatmullRomWeights(fraction.x);
+    vec4  wy      = CatmullRomWeights(fraction.y);
+    float w12x    = wx[1] + wx[2];
+    float w12y    = wy[1] + wy[2];
+    float u0      = (float(base.x) - 0.5) * invExtent.x;
+    float u12     = (float(base.x) + 0.5 + wx[2] / w12x) * invExtent.x;
+    float u3      = (float(base.x) + 2.5) * invExtent.x;
+    float v0      = (float(base.y) - 0.5) * invExtent.y;
+    float v12     = (float(base.y) + 0.5 + wy[2] / w12y) * invExtent.y;
+    float v3      = (float(base.y) + 2.5) * invExtent.y;
+
+    float wTop    = w12x * wy[0];
+    float wLeft   = wx[0] * w12y;
+    float wCenter = w12x * w12y;
+    float wRight  = wx[3] * w12y;
+    float wBottom = w12x * wy[3];
+
+    vec4  sum     = wTop * textureLod(history, vec2(u12, v0), 0.0) + wLeft * textureLod(history, vec2(u0, v12), 0.0)
+                  + wCenter * textureLod(history, vec2(u12, v12), 0.0) + wRight * textureLod(history, vec2(u3, v12), 0.0)
+                  + wBottom * textureLod(history, vec2(u12, v3), 0.0);
+    float weight  = wTop + wLeft + wCenter + wRight + wBottom;
+    return sum / max(weight, 1e-20);
+}

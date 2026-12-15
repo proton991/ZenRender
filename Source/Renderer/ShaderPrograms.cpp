@@ -375,7 +375,6 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                              ComputeFileSP(pRenderDevice, "WorldCacheInitializeSP", "VoxelGI/world_cache_initialize.comp.spv"));
     manager.StoreProgram(ZEN_NEW()
                              ComputeFileSP(pRenderDevice, "WorldCacheLightingSP", "VoxelGI/world_cache_lighting.comp.spv"));
-    manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClearSP", "VoxelGI/glossy_reflection_clear.comp.spv"));
     manager.StoreProgram(ZEN_NEW()
                              ComputeFileSP(pRenderDevice, "GlossyTemporalSP", "VoxelGI/glossy_reflection_temporal.comp.spv"));
     manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClampSP", "VoxelGI/glossy_reflection_clamp.comp.spv"));

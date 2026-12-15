@@ -297,12 +297,9 @@ void ScreenProbeGI::RecordClear(RenderGraph& graph) const
     if (m_useSpecular)
     {
         BindHistory(clear, "ScreenProbeSpecular", "PreviousScreenProbeSpecular", m_specular, true);
+        m_glossy.BindInitialization(clear);
     }
     Dispatch(graph, std::move(clear), GetProbeCount());
-    if (m_useSpecular)
-    {
-        m_glossy.RecordClear(graph);
-    }
 }
 
 bool ScreenProbeGI::InitializeHistories(RenderGraph& graph)

@@ -39,6 +39,8 @@ struct ScreenProbeLighting
     RDGBuffer tileArgs;
     RDGBuffer roughTiles;
     RDGBuffer glossyTiles;
+    RDGBuffer glossyShadeArgs;
+    RDGBuffer glossyBounceArgs;
 };
 
 // The filter initializes the lists. The gather writes classified receivers
@@ -50,8 +52,6 @@ struct GlossyLighting
     RDGBuffer sourceLights;
     RDGBuffer uncoveredArgs;
     RDGBuffer uncoveredPixels;
-    RDGBuffer shadeArgs;
-    RDGBuffer bounceArgs;
     bool      indirectUncovered{false};
 };
 

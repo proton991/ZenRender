@@ -104,8 +104,7 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         buffer.size                  = uint64_t(count) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS * sizeof(Vec4);
         const RDGBuffer filtered     = resources.CreateBuffer(buffer);
         buffer.name                  = "screen_probe_horizontal";
-        buffer.size                  = uint64_t(count) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS * sizeof(Vec4);
-        const RDGBuffer horizontal   = resources.CreateBuffer(buffer);
+        const RDGBuffer horizontal   = settings.filter ? resources.CreateBuffer(buffer) : filtered;
 
         const uint32_t bits          = history.m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
         const bool     useIndirectRT = recordedHits && history.m_device->GetGPUInfo().rayTracing.indirect;
@@ -113,6 +112,8 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         uint32_t       slots         = 0;
         RDGBuffer      hits;
         RDGBuffer      missArgs;
+        RDGBuffer      glossyShadeArgs;
+        RDGBuffer      glossyBounceArgs;
         RDGBuffer      missList;
         RDGBuffer      activeBatches;
         if (recordedHits)
@@ -123,18 +124,25 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
             buffer.name = "screen_probe_hits";
             buffer.size = uint64_t(slots) * ZEN_SCREEN_PROBE_HIT_WORDS * sizeof(uint32_t);
             hits        = resources.CreateBuffer(buffer);
-            RDGBufferDesc missArgsDesc;
-            missArgsDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
+            RDGBufferDesc dispatchArgs;
+            dispatchArgs.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
                                              RHIBufferUsageFlagBits::eTransferDstBuffer);
-            missArgsDesc.name = "screen_probe_miss_args";
-            missArgsDesc.size = sizeof(glm::uvec4);
-            missArgs          = resources.CreateBuffer(missArgsDesc);
-            buffer.name       = "screen_probe_miss_list";
-            buffer.size       = uint64_t(slots) * sizeof(uint32_t);
-            missList          = resources.CreateBuffer(buffer);
-            buffer.name       = "screen_probe_active_batches";
-            buffer.size       = uint64_t(count) * slotBatches * sizeof(uint32_t);
-            activeBatches     = resources.CreateBuffer(buffer);
+            dispatchArgs.name = "screen_probe_miss_args";
+            dispatchArgs.size = sizeof(glm::uvec4);
+            missArgs          = resources.CreateBuffer(dispatchArgs);
+            if (history.m_useSpecular)
+            {
+                dispatchArgs.name = "glossy_shade_args";
+                glossyShadeArgs   = resources.CreateBuffer(dispatchArgs);
+                dispatchArgs.name = "glossy_bounce_args";
+                glossyBounceArgs  = resources.CreateBuffer(dispatchArgs);
+            }
+            buffer.name   = "screen_probe_miss_list";
+            buffer.size   = uint64_t(slots) * sizeof(uint32_t);
+            missList      = resources.CreateBuffer(buffer);
+            buffer.name   = "screen_probe_active_batches";
+            buffer.size   = uint64_t(count) * slotBatches * sizeof(uint32_t);
+            activeBatches = resources.CreateBuffer(buffer);
         }
 
         RDGBufferDesc activeArgsDesc;
@@ -142,6 +150,15 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         activeArgsDesc.size = 4u * sizeof(glm::uvec4);
         activeArgsDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
                                            RHIBufferUsageFlagBits::eTransferDstBuffer);
+        RDGBuffer spreadIndirect;
+        if (settings.filter)
+        {
+            RDGBufferDesc spreadDesc = activeArgsDesc;
+            spreadDesc.name          = "screen_probe_spread_indirect";
+            spreadDesc.size          = sizeof(glm::uvec4);
+            spreadIndirect           = resources.CreateBuffer(spreadDesc);
+        }
+
         if (useIndirectRT)
         {
             activeArgsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eDeviceAddress);
@@ -150,13 +167,6 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         buffer.name                = "screen_probe_active_list";
         buffer.size                = uint64_t(count) * sizeof(uint32_t);
         const RDGBuffer activeList = resources.CreateBuffer(buffer);
-
-        RDGBufferDesc spreadIndirectDesc;
-        spreadIndirectDesc.usageFlags.SetFlags(RHIBufferUsageFlagBits::eStorageBuffer, RHIBufferUsageFlagBits::eIndirectBuffer,
-                                               RHIBufferUsageFlagBits::eTransferDstBuffer);
-        spreadIndirectDesc.name        = "screen_probe_spread_indirect";
-        spreadIndirectDesc.size        = sizeof(glm::uvec4);
-        const RDGBuffer spreadIndirect = resources.CreateBuffer(spreadIndirectDesc);
 
         RDGBuffer specTileArgs;
         RDGBuffer specRoughTiles;
@@ -181,11 +191,21 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
 
         const RDGBuffer            resetSource = resources.ImportBuffer(history.m_activeProbeReset);
         RDGTransferPassCmdRecorder resetPass   = graph.AddTransferPass("ScreenProbeResetArgs");
-        resetPass.CopyBuffer(resetSource, activeArgs, {0, 0, 4u * sizeof(glm::uvec4)})
-            .CopyBuffer(resetSource, spreadIndirect, {0, 0, sizeof(glm::uvec4)});
+        resetPass.CopyBuffer(resetSource, activeArgs, {0, 0, 4u * sizeof(glm::uvec4)});
+        if (spreadIndirect)
+        {
+            resetPass.CopyBuffer(resetSource, spreadIndirect, {0, 0, sizeof(glm::uvec4)});
+        }
         if (recordedHits)
         {
             resetPass.CopyBuffer(resetSource, missArgs, {0, 0, sizeof(glm::uvec4)});
+            // Both append lists use the same empty dispatch (0, 1, 1, count=0).
+            // Distinct destinations preserve the graph edges to the first atomic updates.
+            if (glossyShadeArgs)
+            {
+                resetPass.CopyBuffer(resetSource, glossyShadeArgs, {0, 0, sizeof(glm::uvec4)});
+                resetPass.CopyBuffer(resetSource, glossyBounceArgs, {0, 0, sizeof(glm::uvec4)});
+            }
         }
         if (specTileArgs)
         {
@@ -309,20 +329,29 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         graph.AddComputePass(std::move(integrate)).RecordPassCommands([activeArgs](RDGPassCmdEncoder& encoder) {
             encoder.DispatchIndirect(activeArgs, sizeof(glm::uvec4));
         });
-        // The light the vertical filter's young-probe limit removes from base probes, which the spread pass hands to neighbours.
-        buffer.name = "screen_probe_clipped";
-        buffer.size = uint64_t(history.m_uniforms.grid.z) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
-        const RDGBuffer clipped = resources.CreateBuffer(buffer);
-        for (uint32_t axis = 0; axis < 2; ++axis)
+        // Without spatial taps the first dispatch can finish the normal response and noise
+        // directly. There is no neighborhood limit and no clipped energy to redistribute.
+        RDGBuffer clipped;
+        if (settings.filter)
+        {
+            buffer.name = "screen_probe_clipped";
+            buffer.size = uint64_t(history.m_uniforms.grid.z) * (ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + 1u) * sizeof(Vec4);
+            clipped     = resources.CreateBuffer(buffer);
+        }
+        const uint32_t axes = settings.filter ? 2u : 1u;
+        for (uint32_t axis = 0; axis < axes; ++axis)
         {
             RDGComputePassDesc filter;
             filter.SetShaderProgramName(axis == 0 ? "ScreenProbeFilterSP" : "ScreenProbeFilterVerticalSP");
-            filter.SetPassTag(axis == 0 ? "ScreenProbeSpatialHorizontal" : "ScreenProbeSpatial");
+            filter.SetPassTag(!settings.filter ? "ScreenProbeResolve"
+                              : axis == 0      ? "ScreenProbeSpatialHorizontal"
+                                               : "ScreenProbeSpatialVertical");
             history.Bind(filter, receiver);
             if (axis == 1)
             {
                 filter.BindStorageBuffer("HorizontalScreenProbeLighting", horizontal);
-                filter.BindStorageBuffer("ScreenProbeClipped", clipped, RDGContentGuarantee::eFullWrite);
+                // Only base probes with positive outgoing weight publish coefficients.
+                filter.BindStorageBuffer("ScreenProbeClipped", clipped, RDGContentGuarantee::eProducedElements);
                 filter.BindStorageBuffer("ScreenProbeSpreadIndirect", spreadIndirect);
             }
             filter.BindStorageBuffer("FilteredScreenProbeLighting", axis == 0 ? horizontal : filtered,
@@ -334,16 +363,19 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
                 encoder.DispatchIndirect(activeArgs, 2u * sizeof(glm::uvec4));
             });
         }
-        RDGComputePassDesc spread;
-        spread.SetShaderProgramName("ScreenProbeSpreadSP");
-        spread.SetPassTag("ScreenProbeSpread");
-        history.Bind(spread, receiver);
-        spread.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
-        spread.BindStorageBuffer("ScreenProbeClipped", clipped);
-        spread.UseIndirectBuffer(spreadIndirect);
-        graph.AddComputePass(std::move(spread)).RecordPassCommands([spreadIndirect](RDGPassCmdEncoder& encoder) {
-            encoder.DispatchIndirect(spreadIndirect, 0);
-        });
+        if (settings.filter)
+        {
+            RDGComputePassDesc spread;
+            spread.SetShaderProgramName("ScreenProbeSpreadSP");
+            spread.SetPassTag("ScreenProbeSpread");
+            history.Bind(spread, receiver);
+            spread.BindStorageBuffer("FilteredScreenProbeLighting", filtered);
+            spread.BindStorageBuffer("ScreenProbeClipped", clipped, RDGContentGuarantee::eConsumeProducedElements);
+            spread.UseIndirectBuffer(spreadIndirect);
+            graph.AddComputePass(std::move(spread)).RecordPassCommands([spreadIndirect](RDGPassCmdEncoder& encoder) {
+                encoder.DispatchIndirect(spreadIndirect, 0);
+            });
+        }
         if (history.m_uniforms.residualEnvironment != 0u)
         {
             history.RecordSources(graph, voxelGI, scene, receiver);
@@ -383,7 +415,8 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
                 encoder.DispatchIndirect(activeArgs, 0u);
             });
         }
-        result = {filtered, filteredSpecular, history.m_sourceLights, specTileArgs, specRoughTiles, specGlossyTiles};
+        result = {filtered,       filteredSpecular, history.m_sourceLights, specTileArgs,
+                  specRoughTiles, specGlossyTiles,  glossyShadeArgs,        glossyBounceArgs};
     }
     return result;
 }

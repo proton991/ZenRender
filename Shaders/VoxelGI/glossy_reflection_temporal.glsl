@@ -5,6 +5,16 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 shared uint sTileGlossy;
 
+GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history, bool includeRoughSamples, out float aniso)
+{
+    GIDenoiseGuide guide = GlossyUnpackGuide(history.position, history.normal, aniso);
+    if (!includeRoughSamples && !GlossyReceiver(guide, aniso))
+    {
+        guide.identity = 0u;
+    }
+    return guide;
+}
+
 void GlossySampleReprojection(vec4           clip,
                               GIDenoiseGuide guide,
                               float          aniso,
@@ -51,8 +61,8 @@ void GlossySampleReprojection(vec4           clip,
                 if (GlossyInView(q))
                 {
                     GlossyHistory  old       = glossyPrevious[GlossyIndex(q)];
-                    GIDenoiseGuide oldGuide  = GlossyHistoryGuide(old, roughSample);
-                    float          oldAniso  = GlossyHistoryAnisotropy(old);
+                    float          oldAniso;
+                    GIDenoiseGuide oldGuide  = GlossyHistoryGuide(old, roughSample, oldAniso);
                     bool           oldMirror = oldAniso <= 0.0 && oldGuide.roughness < glossy.control.w;
                     bool           valid     = false;
                     if (old.moments.z > 0.0 && mirror == oldMirror)
@@ -213,13 +223,12 @@ void main()
             float weight       = 0.0;
             uint  historyState = glossy.extent.z & 3u;
             bool  historyValid = (!GlossyDeterministicMirror(guide, aniso) || (distance > 0.0 && hybrid.resolution.w != 0u))
-                              && historyState != 0u && (!roughSample || historyState == 1u)
-                              && glossy.control.x != 0.0 && hybrid.reflection.y != 0u;
+                              && glossy.control.x != 0.0 && (!roughSample || historyState == 1u);
             if (historyValid && hybrid.resolution.w != 0u)
             {
                 GlossyHistory  old       = glossyPrevious[index];
-                GIDenoiseGuide oldGuide  = GlossyHistoryGuide(old, roughSample);
-                float          oldAniso  = GlossyHistoryAnisotropy(old);
+                float          oldAniso;
+                GIDenoiseGuide oldGuide  = GlossyHistoryGuide(old, roughSample, oldAniso);
                 bool           oldMirror = oldAniso <= 0.0 && oldGuide.roughness < glossy.control.w;
                 if (old.moments.z > 0.0 && mirror == oldMirror && (aniso > 0.0) == (oldAniso > 0.0)
                     && abs(aniso - oldAniso) <= 0.15 && DenoiseHistoryRejection(guide, oldGuide, true) == 0.0)
@@ -291,15 +300,13 @@ void main()
             const float kGlossyStationaryFrames  = 64.0;
             // A perspective camera rotating about its eye keeps the outgoing direction at each
             // reprojected surface point. Its accepted history has the same angular support.
-            bool        stationary               = historyState == 1u && !parallax;
-            float       ageLimit                 = stationary ? kGlossyStationaryFrames : kGlossyHistoryFrames;
-            bool        stale                    = historyState == 2u && mirror && survivingAge > kGlossyHistoryFrames;
-            float       age                      = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
-            vec4        filteredCurrent          = current;
-            vec4        nextFast                 = mix(fast, filteredCurrent, 1.0 / min(age, 4.0));
-            result.slow   = mix(slow, filteredCurrent, 1.0 / age);
-            result.fast   = nextFast;
-            float filteredLuminance = GlossyLuma(filteredCurrent.rgb);
+            bool  stationary        = historyState == 1u && !parallax;
+            float ageLimit          = stationary ? kGlossyStationaryFrames : kGlossyHistoryFrames;
+            bool  stale             = historyState == 2u && mirror && survivingAge > kGlossyHistoryFrames;
+            float age               = weight >= .01 && !stale ? min(survivingAge + 1.0, ageLimit) : 1.0;
+            result.slow             = mix(slow, current, 1.0 / age);
+            result.fast             = mix(fast, current, 1.0 / min(age, 4.0));
+            float filteredLuminance = GlossyLuma(current.rgb);
             float momentWindow      = min(age, stationary ? 32.0 : 8.0);
             float trackedDistance   = distance;
             if (!mirror)

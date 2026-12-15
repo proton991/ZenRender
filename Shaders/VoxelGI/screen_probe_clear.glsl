@@ -4,6 +4,10 @@
 #define SCREEN_CDF_WRITE
 #define SCREEN_PROBE_COMPUTE
 #include "screen_probe.glsl"
+#ifndef SCREEN_PROBE_DIFFUSE_ONLY
+#    define GLOSSY_CLEAR
+#    include "glossy_reflection.glsl"
+#endif
 layout(local_size_x = 64) in;
 void main()
 {
@@ -48,6 +52,12 @@ void main()
 #endif
         }
 #ifndef SCREEN_PROBE_DIFFUSE_ONLY
+        // The receiver lattice and the adaptive probe grid have independent extents.
+        for (uint cell  = index * gl_WorkGroupSize.x + lane; cell < uint(glossyPrevious.length());
+             cell      += screenProbe.grid.w * gl_WorkGroupSize.x)
+        {
+            glossyPrevious[cell] = GlossyEmpty();
+        }
         for (uint item = lane; item < ZEN_SCREEN_PROBE_ATLAS_CELLS; item += gl_WorkGroupSize.x)
         {
             probeSpecularData[index * ZEN_SCREEN_PROBE_ATLAS_CELLS + item]                   = uvec2(0);

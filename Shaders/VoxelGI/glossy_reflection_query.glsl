@@ -616,10 +616,11 @@ void main()
         return;
     }
     bool           edgeResolve = marker == kGlossyEdgeResolve;
-    GIDenoiseGuide guide       = GlossyGuide(p);
+    vec4           surface     = texelFetch(receiverRoughness, p, 0);
+    GIDenoiseGuide guide       = GlossyGuide(p, surface);
     vec3           tangent;
     vec3           bitangent;
-    float          aniso      = DecodeGBufferAnisotropy(texelFetch(receiverRoughness, p, 0), guide.normal, tangent, bitangent);
+    float          aniso      = DecodeGBufferAnisotropy(surface, guide.normal, tangent, bitangent);
     vec3           view       = DenoiseView(guide.position);
     bool           mirror     = aniso <= 0.0 && guide.roughness < glossy.control.w;
     uint           seed       = HybridHash(HybridMorton(uvec2(p)));
@@ -687,6 +688,7 @@ void main()
         vec3 environment  = MaterialEnvironment(primaryDir, clamp(guide.roughness, 0.04, 1.0));
         value.rgb        -= value.a * environment * (sceneUbo.environment.x * sceneUbo.environment.z);
     }
+    ApplyGlossyHorizon(guide, view, primaryDir, aniso, surface, value);
     imageStore(probeSpecular, p, value);
 }
 #else

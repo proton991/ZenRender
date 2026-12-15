@@ -1,3 +1,4 @@
+#define GLOSSY_HISTORY_READ
 #define GLOSSY_RAW_READ
 #ifndef GLOSSY_FILTER_HORIZONTAL
 #    define GLOSSY_FILTER_READ
@@ -15,15 +16,15 @@ layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
 #endif
 
 const int kGlossyFilterHalo = 16;
+shared uint sWorkgroupActive;
 
 #ifdef GLOSSY_FILTER_HORIZONTAL
-layout(local_size_x = 64, local_size_y = 1) in;
-const uint kGlossyTileSpan = 64u;
+layout(local_size_x = ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH, local_size_y = 1) in;
+const uint kGlossyTileSpan = ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH;
 const uint kGlossyHaloSpan = kGlossyTileSpan + uint(2 * kGlossyFilterHalo); // 96
 
 shared uvec2 sValue[kGlossyHaloSpan];
 shared uvec2 sDirectMass[kGlossyHaloSpan];
-shared uint  sWorkgroupActive;
 
 uvec2 PackGlossyHalf4(vec4 v)
 {
@@ -94,7 +95,6 @@ void GlossyLoadHorizontalSlot(uint slot, ivec2 q, bool hasReflectedLights, bool 
 }
 #else
 layout(local_size_x = 8, local_size_y = 8) in;
-shared uint sWorkgroupActive;
 #endif
 
 // Field-GI mirror fallback (radius 1, never executed on hardware RT where GlossyDeterministicMirror is true).
@@ -178,6 +178,8 @@ void main()
     }
 #endif
 
+    ivec2 p        = ivec2(gl_GlobalInvocationID.xy);
+    bool  valid    = GlossyInView(p);
     ivec2 tileGrid = ivec2((glossy.extent.xy + 7u) >> 3u);
     if (gl_LocalInvocationIndex == 0u)
     {
@@ -185,42 +187,58 @@ void main()
     }
     barrier();
 
+    // Vertical groups read one column up to kGlossyFilterHalo rows away from
+    // any tile within one tile of a glossy receiver. Cover those rows first.
 #ifdef GLOSSY_FILTER_HORIZONTAL
     const bool horizontal = true;
-    uint       row        = gl_LocalInvocationID.x;
+    const int  span       = int(kGlossyTileSpan) / 8;
+    const int  haloTiles  = (kGlossyFilterHalo + 7) / 8;
+#else
+    const bool horizontal = false;
+    const int  span       = 1;
+    const int  haloTiles  = 0;
+#endif
+    const uint columns = uint(span + 2);
+    const uint rows    = uint(3 + 2 * haloTiles);
+    int        tx0     = int(gl_WorkGroupID.x) * span - 1;
+    int        ty0     = (p.y >> 3) - 1 - haloTiles;
+    bool       laneHit = false;
+    for (uint k = gl_LocalInvocationIndex; k < columns * rows && !laneHit; k += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
     {
-        int  tx0     = int(gl_WorkGroupID.x) * 8 - 1;
-        int  ty0     = int(gl_WorkGroupID.y >> 3u) - 3;
-        bool laneHit = false;
-        for (uint k = row; k < 70u && !laneHit; k += 64u)
+        int tx = tx0 + int(k % columns);
+        int ty = ty0 + int(k / columns);
+        if (tx >= 0 && tx < tileGrid.x && ty >= 0 && ty < tileGrid.y)
         {
-            int tx = tx0 + int(k % 10u);
-            int ty = ty0 + int(k / 10u);
-            if (tx >= 0 && tx < tileGrid.x && ty >= 0 && ty < tileGrid.y)
-            {
-                laneHit = glossyTileMask[uint(ty) * uint(tileGrid.x) + uint(tx)] != 0u;
-            }
+            laneHit = glossyTileMask[uint(ty) * uint(tileGrid.x) + uint(tx)] != 0u;
         }
-        if (subgroupBallot(laneHit) != uvec4(0u) && subgroupElect())
-        {
-            atomicOr(sWorkgroupActive, 1u);
-        }
+    }
+    if (subgroupBallot(laneHit) != uvec4(0u) && subgroupElect())
+    {
+        atomicOr(sWorkgroupActive, 1u);
     }
     barrier();
     if (sWorkgroupActive == 0u)
     {
+        // Inactive rows of the intermediate are outside the vertical footprint.
+        // When filtering is disabled the first dispatch writes the final signal.
+        if (valid && (!horizontal || glossy.control.y == 0.0))
+        {
+            uint index                    = GlossyIndex(p);
+            glossyOutput[2u * index]      = vec4(0.0);
+            glossyOutput[2u * index + 1u] = vec4(0.0);
+        }
         return;
     }
-    ivec2 baseCoord          = ivec2(int(gl_WorkGroupID.x * kGlossyTileSpan), int(gl_WorkGroupID.y));
-    ivec2 p                  = baseCoord + ivec2(int(row), 0);
-    bool  valid              = GlossyInView(p);
-    bool  hasReflectedLights = GlossyHasReflectedLights();
-    bool  computeResidual    = gi.lighting.y != 0.0;
-    uint  centerSlot         = uint(kGlossyFilterHalo) + row;
+    bool hasReflectedLights = GlossyHasReflectedLights();
+#ifdef GLOSSY_FILTER_HORIZONTAL
+    uint  row             = gl_LocalInvocationID.x;
+    ivec2 baseCoord       = ivec2(int(gl_WorkGroupID.x * kGlossyTileSpan), int(gl_WorkGroupID.y));
+    bool  computeResidual = gi.lighting.y != 0.0;
+    uint  centerSlot      = uint(kGlossyFilterHalo) + row;
 
     GlossyHistory center;
     GlossyLoadHorizontalSlot(centerSlot, p, hasReflectedLights, computeResidual, center);
-    if (row < uint(2 * kGlossyFilterHalo))
+    if (glossy.control.y != 0.0 && row < uint(2 * kGlossyFilterHalo))
     {
         bool          leftHalo = row < uint(kGlossyFilterHalo);
         uint          haloSlot = leftHalo ? row : (kGlossyTileSpan + row);
@@ -230,38 +248,7 @@ void main()
     }
     barrier();
 #else
-    const bool horizontal = false;
-    {
-        bool laneHit = false;
-        if (gl_LocalInvocationIndex < 9u)
-        {
-            int tx = int(gl_WorkGroupID.x) + int(gl_LocalInvocationIndex % 3u) - 1;
-            int ty = int(gl_WorkGroupID.y) + int(gl_LocalInvocationIndex / 3u) - 1;
-            if (tx >= 0 && tx < tileGrid.x && ty >= 0 && ty < tileGrid.y)
-            {
-                laneHit = glossyTileMask[uint(ty) * uint(tileGrid.x) + uint(tx)] != 0u;
-            }
-        }
-        if (subgroupBallot(laneHit) != uvec4(0u) && subgroupElect())
-        {
-            atomicOr(sWorkgroupActive, 1u);
-        }
-    }
-    barrier();
-    ivec2 p     = ivec2(gl_GlobalInvocationID.xy);
-    bool  valid = GlossyInView(p);
-    if (sWorkgroupActive == 0u)
-    {
-        if (valid)
-        {
-            uint index                    = GlossyIndex(p);
-            glossyOutput[2u * index]      = vec4(0.0);
-            glossyOutput[2u * index + 1u] = vec4(0.0);
-        }
-        return;
-    }
-    bool hasReflectedLights = GlossyHasReflectedLights();
-    uint centerSlot         = 0u;
+    uint centerSlot = 0u;
 #endif
 
     if (valid)

@@ -9,31 +9,12 @@ layout(set = 1, binding = 152, rgba16f) writeonly uniform image2D currentReflect
 layout(set = 1, binding = 167) uniform usampler2D previousReflectionMeta;
 layout(set = 1, binding = 168, rg32ui) writeonly uniform uimage2D currentReflectionMeta;
 
-vec4 ReflectionHistoryCubic5Tap(ivec2 base, vec2 fraction, vec2 invExtent)
+// The probe supplies a batch prior. Only its sub-ray deficit over the history
+// window is available to the local estimator, at its measured precision.
+float RoughSampleShare(float confidence, float samples, float precisionRatio, float deficit)
 {
-    vec4  wx      = CatmullRomWeights(fraction.x);
-    vec4  wy      = CatmullRomWeights(fraction.y);
-    float w12x    = wx[1] + wx[2];
-    float w12y    = wy[1] + wy[2];
-    float u0      = (float(base.x) - 0.5) * invExtent.x;
-    float u12     = (float(base.x) + 0.5 + wx[2] / w12x) * invExtent.x;
-    float u3      = (float(base.x) + 2.5) * invExtent.x;
-    float v0      = (float(base.y) - 0.5) * invExtent.y;
-    float v12     = (float(base.y) + 0.5 + wy[2] / w12y) * invExtent.y;
-    float v3      = (float(base.y) + 2.5) * invExtent.y;
-
-    float wTop    = w12x * wy[0];
-    float wLeft   = wx[0] * w12y;
-    float wCenter = w12x * w12y;
-    float wRight  = wx[3] * w12y;
-    float wBottom = w12x * wy[3];
-
-    vec4 sum = wTop * textureLod(previousReflectionColor, vec2(u12, v0), 0.0)
-             + wLeft * textureLod(previousReflectionColor, vec2(u0, v12), 0.0)
-             + wCenter * textureLod(previousReflectionColor, vec2(u12, v12), 0.0)
-             + wRight * textureLod(previousReflectionColor, vec2(u3, v12), 0.0)
-             + wBottom * textureLod(previousReflectionColor, vec2(u12, v3), 0.0);
-    return sum / max(wTop + wLeft + wCenter + wRight + wBottom, 1e-20);
+    float local = min(samples / (samples + float(ZEN_SCREEN_PROBE_RAYS)), precisionRatio);
+    return mix(confidence, max(confidence, local), deficit);
 }
 
 // Both estimators measure incoming radiance plus escape probability, before the current
@@ -69,7 +50,7 @@ void CombineRoughReceiverSamples(ivec2 pixel, GIDenoiseGuide guide, vec3 directi
                     if (w > 0.0)
                     {
                         sum     += w * glossyCurrent[idx].slow;
-                        moments += GlossyObservationMomentsVec(hMom, w);
+                        moments += GlossyObservationMoments(hMom, w);
                     }
                 }
             }
@@ -79,22 +60,39 @@ void CombineRoughReceiverSamples(ivec2 pixel, GIDenoiseGuide guide, vec3 directi
     {
         // Effective sample size of the weighted radiance observations. In a uniform dark
         // field use geometric sample count. A rare high-energy path reduces the count.
-        float count = GlossyEffectiveSampleCount(moments);
+        float relativePrecision;
+        float count = GlossyEffectiveSampleCount(moments, relativePrecision);
         // Effective sample count is invariant to scaling all weights. A small surviving
         // part of a neighbor's footprint must not count as its entire history here.
         float coverage   = min(moments.x, 1.0);
-        // The probe already supplies a batch. Only the fraction of independent
-        // observations in excess of that batch adds directional information.
         float effective  = coverage * count;
-        float confidence = max(effective - float(ZEN_SCREEN_PROBE_RAYS), 0.0) / max(effective, 1.0);
-        float fineWeight = (1.0 - support) * coverage * confidence;
+        float batch      = float(ZEN_SCREEN_PROBE_RAYS);
+        float deficit    = max(1.0 - support * batch * ProbeHistoryLimit(), 0.0);
+        float baseline   = max(effective - batch, 0.0) / max(effective, 1.0);
+        float confidence = baseline;
+        if (hybrid.resolution.w != 0u && deficit > 0.0)
+        {
+            // At rest the local mean samples the same lobe. Only repeated
+            // observations can increase the mass carried to the next frame.
+            confidence = RoughSampleShare(baseline, max(effective - 1.0, 0.0), relativePrecision, deficit);
+        }
+        float available  = (1.0 - support) * coverage;
+        float fineWeight = available * confidence;
+        if (support > 0.0 && deficit > 0.0)
+        {
+            // One observation can refine an existing estimate on return. Giving
+            // it independent history mass would carry a bright path into adjacent
+            // pixels on reprojection. It cannot fill an empty footprint alone.
+            float fresh = RoughSampleShare(baseline, min(effective, 1.0), relativePrecision, deficit);
+            fineWeight  = available * max(confidence, fresh);
+        }
         if (fineWeight > 0.0)
         {
             // The probe already estimates the whole lobe. Replace only the part covered
             // by independent rays, even when the original probe mass was very small.
-            vec4 fine = sum / moments.x;
-            value     = support > 0.0 ? mix(value, fine, fineWeight) : fine;
-            support  += fineWeight;
+            vec4 fine  = sum / moments.x;
+            value      = support > 0.0 ? mix(value, fine, fineWeight) : fine;
+            support   += available * confidence;
         }
     }
 }
@@ -285,7 +283,7 @@ bool ResolveProbeReflection(ivec2          pixel,
         {
             // Carry observation mass with positive bilinear weights. Reconstruct incident radiance
             // with 5 hardware bilinear taps to avoid diffusing the reflected image during motion.
-            vec4 cubic = ReflectionHistoryCubic5Tap(base, fraction, invExtent);
+            vec4 cubic = ProbeHistoryCubic5Tap(previousReflectionColor, base, fraction, invExtent);
             sum        = currentWeight * value + (weight - currentWeight) * clamp(cubic, low, high);
         }
     }

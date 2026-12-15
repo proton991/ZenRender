@@ -63,12 +63,12 @@ vec4 ProbeFilterInput(uint index, uint item)
     return probeLighting[ProbeLightingAddress(index, item)];
 #endif
 }
-// The output coefficients for one scale per signal: normalized, and in the vertical pass with the normal
-// response separated from the anchor.
+// Separate the normal response from the anchor only when writing the final coefficients.
 void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
                        SignalValues scale,
                        SignalValues total,
                        vec3         normal,
+                       bool         finalPass,
                        out vec4     finished[4u * PROBE_SIGNALS])
 {
     for (uint signal = 0u; signal < PROBE_SIGNALS; ++signal)
@@ -79,10 +79,11 @@ void ProbeFilterFinish(vec4         sums[4u * PROBE_SIGNALS],
         for (uint channel = 0u; channel < 3u; ++channel)
         {
             vec4 filtered = sums[base + channel] * normalization;
-#ifdef PROBE_FILTER_VERTICAL
-            filtered         = ProbeNormalResponse(filtered, normal);
-            anchor[channel] -= max(dot(filtered.xyz, normal), 0.0);
-#endif
+            if (finalPass)
+            {
+                filtered         = ProbeNormalResponse(filtered, normal);
+                anchor[channel] -= max(dot(filtered.xyz, normal), 0.0);
+            }
             finished[base + channel] = filtered;
         }
         finished[base + 3u] = anchor;
@@ -110,9 +111,7 @@ void main()
         SignalValues nearestPeak = SignalValues(-1.0);
 #endif
         SignalValues total;
-#ifdef PROBE_FILTER_VERTICAL
-        float age = probe.normal.w;
-#endif
+        float        age = probe.normal.w;
         SignalValues sampleAge, centerNoise;
         float        skyResolved = 0.0;
         SignalValues groupLuma[3], groupWeight[3];
@@ -126,11 +125,9 @@ void main()
         {
             offsetIrradiance[signal] = vec3(0);
             vec4 raw                 = probeLighting[ProbeLightingAddress(index, SignalStatistics(signal))];
-#ifdef PROBE_FILTER_VERTICAL
-            age = min(age, raw.z);
-#endif
-            float meanNoise     = ProbeMeanNoise(raw);
-            centerNoise[signal] = meanNoise;
+            age                      = min(age, raw.z);
+            float meanNoise          = ProbeMeanNoise(raw);
+            centerNoise[signal]      = meanNoise;
             if (signal == 0u)
             {
                 skyResolved = 1.0 - smoothstep(.10, .35, ProbeMeanNoiseRatio(raw, meanNoise));
@@ -419,15 +416,26 @@ void main()
                 result[signal * 4u + channel] = directionSums[signal * 3u + channel][gl_LocalInvocationIndex];
             }
         }
+        const bool finalPass = true;
+#else
+        bool finalPass = screenProbe.control.w == 0.0;
 #endif
         vec4 kept[4u * PROBE_SIGNALS];
-        ProbeFilterFinish(result, scale, total, probe.normal.xyz, kept);
+        ProbeFilterFinish(result, scale, total, probe.normal.xyz, finalPass, kept);
         SignalValues filteredNoise = noiseSum / max(total * total, SignalValues(1e-20));
-#ifdef PROBE_FILTER_VERTICAL
-        vec2 statsNoise = max(centerNoise.xy, filteredNoise * scale * scale);
-        kept[3].w       = uintBitsToFloat(packHalf2x16(min(sqrt(statsNoise), vec2(65504.0))));
-        kept[7].w       = age;
+        if (finalPass)
+        {
+            vec2 statsNoise = max(centerNoise.xy, filteredNoise * scale * scale);
+            kept[3].w       = uintBitsToFloat(packHalf2x16(min(sqrt(statsNoise), vec2(65504.0))));
+            kept[7].w       = age;
+        }
+        else
+        {
+            kept[3].w = filteredNoise.x;
+            kept[7].w = filteredNoise.y;
+        }
         const uint stride = ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
+#ifdef PROBE_FILTER_VERTICAL
         // Record the light the limit removed, so that the coplanar base probes around this one receive it
         // instead of it being lost. A probe without such neighbours keeps the old, lossy limit.
         float outgoing = 0.0;
@@ -452,7 +460,7 @@ void main()
             if (outgoing > 0.0)
             {
                 vec4 full[4u * PROBE_SIGNALS];
-                ProbeFilterFinish(result, SignalValues(1), total, probe.normal.xyz, full);
+                ProbeFilterFinish(result, SignalValues(1), total, probe.normal.xyz, true, full);
                 // The spread recovers what clipping ordinary two- to four-fold tail samples removes; conserving a rare
                 // spike would spread it into a wide halo. The limit scales a signal uniformly, so its clipped light is
                 // (1 - scale) / scale times what it keeps. Hand out at most kProbeSpreadMaximumRatio times the kept light
@@ -471,10 +479,6 @@ void main()
             }
             clippedProbeLighting[clippedBase + stride] = vec4(outgoing, 0.0, 0.0, 0.0);
         }
-#else
-        kept[3].w         = filteredNoise.x;
-        kept[7].w         = filteredNoise.y;
-        const uint stride = 4u * PROBE_SIGNALS;
 #endif
         for (uint item = 0u; item < stride; ++item)
         {

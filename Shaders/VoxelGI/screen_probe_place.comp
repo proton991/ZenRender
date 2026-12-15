@@ -8,6 +8,8 @@
 #include "screen_probe.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const bool kAdaptive = false;
+const float kProbeAnchorAlignment            = .98;
+
 ScreenProbe ProbeReceiver(ivec2 pixel)
 {
     pixel         = clamp(pixel, ivec2(0), ivec2(hybrid.resolution.xy) - 1);
@@ -16,6 +18,25 @@ ScreenProbe ProbeReceiver(ivec2 pixel)
     return ScreenProbe(vec4(valid ? HybridPosition(pixel) : vec3(0), valid ? 1.0 : 0.0),
                        vec4(valid ? HybridGeometricNormal(pixel) : vec3(0, 0, 1), 1),
                        uvec4(0xffffffffu, uvec2(pixel), identity));
+}
+
+// Adaptive probes represent the selected pixel. Even a subpixel shift along
+// its face can move an anchor through a second face at a contact.
+bool ProbeCrossesContact(ScreenProbe probe, vec3 previous)
+{
+    const ivec2 offsets[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    bool        crossed    = false;
+    for (int tap = 0; tap < 4 && !crossed; ++tap)
+    {
+        ScreenProbe neighbor = ProbeReceiver(ivec2(probe.source.yz) + offsets[tap]);
+        if (neighbor.position.w != 0.0 && dot(neighbor.normal.xyz, probe.normal.xyz) <= kProbeAnchorAlignment)
+        {
+            float gap    = dot(neighbor.normal.xyz, probe.position.xyz - neighbor.position.xyz);
+            float oldGap = dot(neighbor.normal.xyz, previous - neighbor.position.xyz);
+            crossed      = (gap > 0.0) != (oldGap > 0.0);
+        }
+    }
+    return crossed;
 }
 
 bool ProbeTileOnReceiver(ScreenProbe probe)
@@ -164,6 +185,21 @@ ScreenProbe        ProbeAdaptiveReceiver(uint tile)
         uvec2 pixel  = origin + pixelStride / 2u + pixelStride * uvec2(corner % side, corner / side);
         if (all(lessThan(pixel, uvec2(hybrid.resolution.xy))))
         {
+            // Always taking the lower-right texel of a 2x2 stratum can miss a thin
+            // silhouette in every frame. Keep interior anchors fixed. At a boundary,
+            // prefer a covered row and stagger the column without animating the grid.
+            if (pixelStride == 2u)
+            {
+                uvec4 ids = textureGather(receiverSurface, vec2(pixel) / vec2(hybrid.resolution.xy), 1);
+                if (any(equal(ids, uvec4(0))) && any(notEqual(ids, uvec4(0))))
+                {
+                    // Gather order is lower-left, lower-right, upper-right, upper-left.
+                    bool  upper  = (ids.x | ids.y) == 0u;
+                    uvec2 row    = upper ? ids.wz : ids.xy;
+                    bool  left   = row.y == 0u || (row.x != 0u && ((corner / side) & 1u) != 0u);
+                    pixel       -= uvec2(left, upper);
+                }
+            }
             candidate = ProbeReceiver(ivec2(pixel));
         }
     }
@@ -239,9 +275,9 @@ bool EvaluatePredecessorCandidate(ScreenProbe probe,
         vec2        displacement    = pixel - (vec2(probe.source.yz) + .5);
         float       distanceSquared = dot(displacement, displacement);
         float       alignment       = dot(old.normal.xyz, probe.normal.xyz);
-        bool        stable          = old.position.w != 0.0 && old.source.w == probe.source.w && alignment > .98
-                                   && distanceSquared < 2.25 * float(screenProbe.spacing * screenProbe.spacing);
-        ivec2 oldReceiver = ivec2(floor(pixel));
+        bool        stable      = old.position.w != 0.0 && old.source.w == probe.source.w && alignment > kProbeAnchorAlignment
+                               && distanceSquared < 2.25 * float(screenProbe.spacing * screenProbe.spacing);
+        ivec2       oldReceiver = ivec2(floor(pixel));
         if (stable && HybridInView(oldReceiver))
         {
             float candidateWeight  = ProbePlaneWeight(probe.position.xyz, probe.normal.xyz, old) / (1.0 + distanceSquared);
@@ -386,7 +422,12 @@ void main()
                     retain = distanceSquared < drift * float(screenProbe.spacing * screenProbe.spacing)
                           && (keepDrifted || ProbeTileOnReceiver(probe));
                 }
-                if (retain && (!fast || coplanar))
+                if (kAdaptive && retain && !stationary && ProbeCrossesContact(probe, old.position.xyz))
+                {
+                    // The old lighting would also leak through a relocated probe. Start a fresh observation.
+                    probe.source.x = 0xffffffffu;
+                }
+                else if (retain && (!fast || coplanar))
                 {
                     probe.position = old.position;
                     probe.normal   = vec4(old.normal.xyz, min(old.normal.w + 1.0, 1152.0));

@@ -3,4 +3,5 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #define GLOSSY_FILTER_HORIZONTAL
+#define GLOSSY_UNCOVERED_RESET
 #include "glossy_reflection_filter_common.glsl"

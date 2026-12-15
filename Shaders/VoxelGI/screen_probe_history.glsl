@@ -116,39 +116,9 @@ bool PixelHistoryTapValidFast(ivec2                p,
     return valid;
 }
 
-// 5-tap Jimenez bilinear Catmull-Rom: algebraically identical to the 12-tap corner-less
-// Catmull-Rom kernel while issuing only 5 hardware bilinear textureLod() fetches instead of 12 texelFetch().
-vec4 PixelHistoryCubic5TapRaw(sampler2D history, ivec2 base, vec2 fraction, vec2 invExtent)
-{
-    vec4  wx     = CatmullRomWeights(fraction.x);
-    vec4  wy     = CatmullRomWeights(fraction.y);
-    float w12x   = wx[1] + wx[2];
-    float w12y   = wy[1] + wy[2];
-    float u0     = (float(base.x) - 0.5) * invExtent.x;
-    float u12    = (float(base.x) + 0.5 + wx[2] / w12x) * invExtent.x;
-    float u3     = (float(base.x) + 2.5) * invExtent.x;
-    float v0     = (float(base.y) - 0.5) * invExtent.y;
-    float v12    = (float(base.y) + 0.5 + wy[2] / w12y) * invExtent.y;
-    float v3     = (float(base.y) + 2.5) * invExtent.y;
-
-    float wTop    = w12x * wy[0];
-    float wLeft   = wx[0] * w12y;
-    float wCenter = w12x * w12y;
-    float wRight  = wx[3] * w12y;
-    float wBottom = w12x * wy[3];
-
-    vec4 sum = wTop * textureLod(history, vec2(u12, v0), 0.0)
-             + wLeft * textureLod(history, vec2(u0, v12), 0.0)
-             + wCenter * textureLod(history, vec2(u12, v12), 0.0)
-             + wRight * textureLod(history, vec2(u3, v12), 0.0)
-             + wBottom * textureLod(history, vec2(u12, v3), 0.0);
-    float weight = wTop + wLeft + wCenter + wRight + wBottom;
-    return sum / max(weight, 1e-20);
-}
-
 vec4 PixelHistoryCubic5Tap(sampler2D history, ivec2 base, vec2 fraction, vec2 invExtent)
 {
-    return max(PixelHistoryCubic5TapRaw(history, base, fraction, invExtent), vec4(0));
+    return max(ProbeHistoryCubic5Tap(history, base, fraction, invExtent), vec4(0));
 }
 
 void LoadPixelHistory(ivec2                   pixel,
@@ -207,7 +177,9 @@ void LoadPixelHistory(ivec2                   pixel,
         }
     }
 
-    bool diffCubicValid = validMask == 0xfu;
+    // A hole has no current signal to constrain cubic extrapolation. Use the
+    // positive, mass-weighted footprint below even when all four guides match.
+    bool diffCubicValid = validMask == 0xfu && observed;
     if (diffCubicValid)
     {
         const ivec2 outer[8] =
@@ -244,20 +216,24 @@ void LoadPixelHistory(ivec2                   pixel,
                 float weight = axes.x * axes.y;
                 if (weight > 0.0)
                 {
+                    // Interpolating color and age separately lets a nearly empty
+                    // tap borrow the mass of a well-observed neighbor.
                     ivec2 p  = base + offset;
-                    sky     += weight * texelFetch(previousSky, p, 0);
-                    bounce  += weight * texelFetch(previousBounce, p, 0);
+                    vec4  s  = texelFetch(previousSky, p, 0);
+                    vec4  b  = texelFetch(previousBounce, p, 0);
+                    sky     += (weight * s.w) * vec4(s.rgb, 1.0);
+                    bounce  += (weight * b.w) * vec4(b.rgb, 1.0);
                 }
             }
         }
-        sky     /= support;
-        bounce  /= support;
+        sky.rgb    /= max(sky.w, 1e-20);
+        bounce.rgb /= max(bounce.w, 1e-20);
         // For an incomplete footprint, bound history by the mass that repeated
         // observations can sustain. The temporal blend below applies decay once.
         float bound = support;
         if (validMask != 0xfu && mass > 0.0)
         {
-            float capacity  = min(mass * kPixelHistoryLimit, 1.0);
+            float capacity  = min(mass * kPixelHistoryLimit, 1.0) * support;
             float retention = capacity * (1.0 - 1.0 / kPixelHistoryLimit);
             bound           = min(bound, mass * capacity / (1.0 - retention));
         }

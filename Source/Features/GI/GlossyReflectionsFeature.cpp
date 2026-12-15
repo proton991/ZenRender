@@ -53,10 +53,6 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
             historyState =
                 history.m_sceneRevision[history.m_current] == history.m_sceneRevision[1u - history.m_current] ? 1u : 2u;
         }
-        history.m_uniforms.extent =
-            glm::uvec4(history.m_extent, historyState | (residualEnvironment ? 4u : 0u) | (sampleRoughReceivers ? 8u : 0u), 0u);
-        history.m_uniforms.control =
-            Vec4(settings.temporal ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .06f);
         const Vec4              clip0  = receiver.uniforms.reconstruction.inverseViewProjection * Vec4(0.0f, 0.0f, 0.5f, 1.0f);
         const Vec4              clip1  = receiver.uniforms.reconstruction.inverseViewProjection * Vec4(0.0f, 1.0f, 0.5f, 1.0f);
         const Vec3              world0 = Vec3(clip0) / std::max(std::abs(clip0.w), 1e-6f);
@@ -64,7 +60,18 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
         const float             halfHeight  = glm::length(world1 - world0);
         const SceneUniformData& sceneData   = *reinterpret_cast<const SceneUniformData*>(scene.GetIndirectSceneUniformData());
         const bool              perspective = sceneData.viewPos.w >= 0.5f;
-        float                   projScale   = 0.0f;
+        // A perspective turn reprojects history, but the outgoing direction at a fixed surface
+        // only changes when the eye moves. Orthographic views use the camera direction instead.
+        const Vec3 viewDirection(sceneData.lightInfo.y, sceneData.lightInfo.z, sceneData.lightInfo.w);
+        const bool sameDirections = receiver.uniforms.previousViewPosition == sceneData.viewPos
+                                 && (perspective || Vec3(receiver.uniforms.previousViewDirection) == viewDirection);
+        const bool reuseHistory   = settings.temporal && historyState != 0u && receiver.uniforms.reflection.y != 0u;
+        history.m_uniforms.extent =
+            glm::uvec4(history.m_extent, historyState | (residualEnvironment ? 4u : 0u) | (sampleRoughReceivers ? 8u : 0u),
+                       sameDirections ? 1u : 0u);
+        history.m_uniforms.control =
+            Vec4(reuseHistory ? 1 : 0, settings.filter ? 1 : 0, float(ZEN_GLOSSY_ROUGHNESS_LIMIT), .06f);
+        float projScale = 0.0f;
         if (!perspective)
         {
             projScale = 0.5f * float(history.m_extent.y) / std::max(halfHeight, 1e-4f);
@@ -88,13 +95,11 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
             Vec4(projScale, perspective ? 1.0f : 0.0f, result.indirectUncovered ? 1.0f : 0.0f, hardware ? 32.0f : 64.0f);
         RDGBufferDesc desc;
         desc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
-        desc.name                = "glossy_raw";
-        desc.size                = uint64_t(history.m_extent.x) * history.m_extent.y * 32u;
-        result.raw               = resources.CreateBuffer(desc);
-        desc.name                = "glossy_repaired";
-        const RDGBuffer repaired = resources.CreateBuffer(desc);
-        desc.name                = "glossy_filtered";
-        result.filtered          = resources.CreateBuffer(desc);
+        desc.name       = "glossy_raw";
+        desc.size       = uint64_t(history.m_extent.x) * history.m_extent.y * 32u;
+        result.raw      = resources.CreateBuffer(desc);
+        desc.name       = "glossy_filtered";
+        result.filtered = resources.CreateBuffer(desc);
         RDGBufferDesc argsDesc;
         argsDesc.name = "glossy_uncovered_args";
         argsDesc.size = sizeof(glm::uvec4);
@@ -112,101 +117,84 @@ GlossyLighting GlossyReflectionsFeature::Record(RenderGraph& graph, const GIGath
         tileMaskDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eStorageBuffer);
         const RDGBuffer tileMask = resources.CreateBuffer(tileMaskDesc);
         result.sourceLights      = probes.sourceLights;
-        if (hardware)
-        {
-            argsDesc.usageFlags.SetFlag(RHIBufferUsageFlagBits::eTransferDstBuffer);
-            argsDesc.name                          = "glossy_shade_args";
-            result.shadeArgs                       = resources.CreateBuffer(argsDesc);
-            argsDesc.name                          = "glossy_bounce_args";
-            result.bounceArgs                      = resources.CreateBuffer(argsDesc);
-            const RDGBuffer            resetSource = resources.ImportBuffer(history.m_indirectReset);
-            RDGTransferPassCmdRecorder initialize  = graph.AddTransferPass("GlossyResetArgs");
-            initialize.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute)
-                .CopyBuffer(resetSource, result.shadeArgs, {0, 0, sizeof(glm::uvec4)})
-                .CopyBuffer(resetSource, result.bounceArgs, {0, 0, sizeof(glm::uvec4)});
-        }
-        history.RecordTrace(graph, voxelGI, scene, cache, receiver, result, {});
+        history.RecordTrace(graph, voxelGI, scene, cache, receiver, probes, result, {});
         RDGComputePassDesc temporal;
         temporal.SetShaderProgramName("GlossyTemporalSP");
         temporal.SetPassTag("GlossyTemporal");
         temporal.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-        history.Bind(temporal, receiver, scene);
+        history.BindReceiver(temporal, receiver, scene);
+        RHIBuffer* const current = history.m_history[history.m_current];
+        temporal.BindStorageBuffer("GlossyCurrent", current, RDGContentGuarantee::eFullWrite);
+        temporal.BindStorageBuffer("GlossyPrevious", history.m_history[1u - history.m_current]);
         temporal.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
         temporal.BindStorageBuffer("GlossyTileMask", tileMask, RDGContentGuarantee::eFullWrite);
         history.Dispatch(graph, std::move(temporal), history.m_extent);
-        // Bound lag on rough reflections. A sharp reflection retains the edges of its reflected scene.
-        // On settled stationary views where every rough pixel has reached kGlossyHistoryFrames, GlossyClamp is a no-op.
-        const bool stationaryStep = historyState == 1u && receiver.uniforms.resolution.w != 0u && settings.temporal
-                                 && receiver.uniforms.reflection.x != 0u && receiver.uniforms.reflection.y != 0u
-                                 && receiver.uniforms.rejection.y > 0.0f;
-        history.m_nextStationaryFrames =
-            stationaryStep ? std::min(history.m_stationaryFrames + 1u, GlossyReflections::kGlossyHistoryFrames) : 0u;
-        if (settings.temporal && !(stationaryStep && history.m_stationaryFrames >= GlossyReflections::kGlossyHistoryFrames))
+        // Even without parallax a newly visible surface can have an isolated bright observation.
+        // Only a held receiver image lets the entire neighborhood mature together.
+        const bool     held = reuseHistory && historyState == 1u && sameDirections && receiver.uniforms.resolution.w != 0u;
+        const uint32_t heldFrames                     = held ? history.m_stationaryFrames[1u - history.m_current] : 0u;
+        history.m_stationaryFrames[history.m_current] = held ? std::min(heldFrames + 1u, ZEN_GLOSSY_HISTORY_FRAMES) : 0u;
+        if (settings.temporal && receiver.uniforms.rejection.y > 0.0f && heldFrames < ZEN_GLOSSY_HISTORY_FRAMES)
         {
             RDGComputePassDesc clamp;
             clamp.SetShaderProgramName("GlossyClampSP");
             clamp.SetPassTag("GlossyClamp");
             clamp.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-            history.Bind(clamp, receiver, scene);
+            history.BindReceiver(clamp, receiver, scene);
+            clamp.BindStorageBuffer("GlossyCurrent", current);
             history.Dispatch(graph, std::move(clamp), history.m_extent);
         }
-        for (uint32_t filterPass : {1u, 2u})
+
+        // Resolving the sky residual and direct term is required even without spatial filtering.
+        desc.name                   = "glossy_horizontal";
+        const RDGBuffer    resolved = settings.filter ? resources.CreateBuffer(desc) : result.filtered;
+        RDGComputePassDesc horizontal;
+        horizontal.SetShaderProgramName("GlossyFilterHorizontalSP");
+        horizontal.SetPassTag(settings.filter ? "GlossyFilterHorizontal" : "GlossyResolve");
+        horizontal.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+        history.BindReceiver(horizontal, receiver, scene);
+        horizontal.BindStorageBuffer("GlossyCurrent", current);
+        horizontal.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
+        horizontal.BindStorageBuffer("GlossyTileMask", tileMask);
+        voxelGI.BindLightingInputs(horizontal, true);
+        voxelGI.BindSecondaryBRDF(horizontal);
+        history.BindSourceLights(horizontal, result);
+        horizontal.BindStorageBuffer("GlossyUncoveredArgs", result.uncoveredArgs, RDGContentGuarantee::eFullWrite);
+        horizontal.BindStorageBuffer("GlossyOutput", resolved,
+                                     settings.filter ? RDGContentGuarantee::eProducedElements
+                                                     : RDGContentGuarantee::eFullWrite);
+        history.Dispatch(graph, std::move(horizontal), history.m_extent, glm::uvec2(ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH, 1u));
+        if (settings.filter)
         {
-            RDGComputePassDesc filter;
-            filter.SetShaderProgramName(filterPass == 1u ? "GlossyFilterHorizontalSP" : "GlossyFilterVerticalSP");
-            filter.SetPassTag(filterPass == 1u ? "GlossyHistoryFix" : "GlossySpatial");
-            filter.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-            history.Bind(filter, receiver, scene, filterPass);
-            filter.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
-            filter.BindStorageBuffer("GlossyTileMask", tileMask);
-            if (filterPass == 1u)
-            {
-                voxelGI.BindLightingInputs(filter, true);
-                voxelGI.BindSecondaryBRDF(filter);
-                history.BindSourceLights(filter, result);
-                filter.BindStorageBuffer("GlossyOutput", repaired, RDGContentGuarantee::eFullWrite);
-            }
-            else
-            {
-                filter.BindStorageBuffer("GlossyFiltered", repaired);
-                filter.BindStorageBuffer("GlossyOutput", result.filtered, RDGContentGuarantee::eFullWrite);
-                filter.BindStorageBuffer("GlossyUncoveredArgs", result.uncoveredArgs, RDGContentGuarantee::eFullWrite);
-            }
-            const glm::uvec2 groupExtent =
-                filterPass == 1u ? glm::uvec2(ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH, 1u) : glm::uvec2(8u, 8u);
-            history.Dispatch(graph, std::move(filter), history.m_extent, groupExtent);
+            // The horizontal mask covers the vertical footprint. Inactive rows remain unwritten.
+            RDGComputePassDesc vertical;
+            vertical.SetShaderProgramName("GlossyFilterVerticalSP");
+            vertical.SetPassTag("GlossyFilterVertical");
+            vertical.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
+            history.BindReceiver(vertical, receiver, scene);
+            vertical.BindStorageBuffer("GlossyCurrent", current);
+            vertical.BindStorageBuffer("GlossyRaw", result.raw, rawRead);
+            vertical.BindStorageBuffer("GlossyTileMask", tileMask);
+            vertical.BindStorageBuffer("GlossyFiltered", resolved, RDGContentGuarantee::eConsumeProducedElements);
+            vertical.BindStorageBuffer("GlossyOutput", result.filtered, RDGContentGuarantee::eFullWrite);
+            history.Dispatch(graph, std::move(vertical), history.m_extent);
         }
         history.m_recorded = true;
     }
     return result;
 }
-void GlossyReflections::BindReceiver(RDGPassDescBase&       pass,
-                                     const HybridReceivers& receiver,
-                                     const SceneResources&  scene,
-                                     uint32_t               passParameter) const
+void GlossyReflections::BindReceiver(RDGPassDescBase& pass, const HybridReceivers& receiver, const SceneResources& scene) const
 {
     receiver.Bind(pass);
     pass.BindSampledTexture("receiverAlbedo", receiver.sampler, receiver.surfaces.albedo);
-    Uniforms uniforms = m_uniforms;
-    uniforms.extent.w = passParameter;
-    pass.BindValue("uGlossyData", uniforms);
+    pass.BindValue("uGlossyData", m_uniforms);
     pass.BindValue("uSceneData", scene.GetIndirectSceneUniformData(), sizeof(SceneUniformData));
 }
 
-void GlossyReflections::Bind(RDGPassDescBase&       pass,
-                             const HybridReceivers& receiver,
-                             const SceneResources&  scene,
-                             uint32_t               passParameter) const
-{
-    BindReceiver(pass, receiver, scene, passParameter);
-    pass.BindStorageBuffer("GlossyCurrent", m_history[m_current]);
-    pass.BindStorageBuffer("GlossyPrevious", m_history[1u - m_current]);
-}
 void GlossyReflections::BindGather(RDGPassDescBase& pass, const GlossyLighting& glossy, bool roughOnly) const
 {
     pass.BindValue("uGlossyData", m_uniforms);
     pass.BindStorageBuffer("GlossyCurrent", m_history[m_current]);
-    pass.BindStorageBuffer("GlossyPrevious", m_history[1u - m_current]);
     if (!roughOnly)
     {
         pass.BindStorageBuffer("GlossyFiltered", glossy.filtered);
@@ -230,7 +218,7 @@ void GlossyReflections::BindSourceLights(RDGPassDescBase& pass, const GlossyLigh
     else
     {
         // With residual environment sampling disabled the shader skips this binding.
-        // Use the read-only history already bound to the pass, leaving raw observations independent.
+        // Use the initialized read-only history as the descriptor fallback.
         pass.BindStorageBuffer("ScreenProbeSourceLights", m_history[1u - m_current]);
     }
 }
@@ -245,16 +233,15 @@ void GlossyReflections::BindTrace(RDGPassDescBase&          pass,
 {
     const bool hardware = voxelGI.UsesRayTracingPipeline();
     cache.Bind(pass);
+    BindReceiver(pass, receiver, scene);
     if (specular)
     {
-        BindReceiver(pass, receiver, scene, 0u);
         pass.BindStorageImage("probeSpecular", specular);
         pass.BindStorageBuffer("GlossyUncoveredArgs", glossy.uncoveredArgs);
         pass.BindStorageBuffer("GlossyUncoveredPixels", glossy.uncoveredPixels, RDGContentGuarantee::eConsumeProducedElements);
     }
     else
     {
-        Bind(pass, receiver, scene);
         pass.BindStorageBuffer("GlossyRaw", glossy.raw,
                                hardware ? RDGContentGuarantee::eProducedElements : RDGContentGuarantee::eFullWrite);
     }
@@ -274,13 +261,14 @@ void GlossyReflections::BindTrace(RDGPassDescBase&          pass,
     }
 }
 
-void GlossyReflections::RecordTrace(RenderGraph&              graph,
-                                    VoxelGIRenderer&          voxelGI,
-                                    SceneResources&           scene,
-                                    const WorldRadianceCache& cache,
-                                    const HybridReceivers&    receiver,
-                                    const GlossyLighting&     glossy,
-                                    RDGTexture                specular) const
+void GlossyReflections::RecordTrace(RenderGraph&               graph,
+                                    VoxelGIRenderer&           voxelGI,
+                                    SceneResources&            scene,
+                                    const WorldRadianceCache&  cache,
+                                    const HybridReceivers&     receiver,
+                                    const ScreenProbeLighting& probes,
+                                    const GlossyLighting&      glossy,
+                                    RDGTexture                 specular) const
 {
     const uint32_t bits = m_device->GetGPUInfo().supportBufferInt64Atomics ? 64u : 32u;
     if (!specular && voxelGI.UsesRayTracingPipeline())
@@ -303,14 +291,14 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
         hitDesc.size                = cellCount * sizeof(uint32_t);
         const RDGBuffer bounceList  = resources.CreateBuffer(hitDesc);
 
-        const RDGBuffer shadeArgs   = glossy.shadeArgs;
-        const RDGBuffer bounceArgs  = glossy.bounceArgs;
+        const RDGBuffer shadeArgs   = probes.glossyShadeArgs;
+        const RDGBuffer bounceArgs  = probes.glossyBounceArgs;
 
         RDGRayTracingPassDesc traceHits;
         traceHits.SetShaderProgramName(NameID(fmt::format("GlossyTraceHits{}SP", bits)));
         traceHits.SetPassTag("GlossyTraceHits");
         traceHits.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-        Bind(traceHits, receiver, scene);
+        BindReceiver(traceHits, receiver, scene);
         cache.Bind(traceHits);
         voxelGI.BindHardwareRayInputs(traceHits, false);
         voxelGI.BindLightingInputs(traceHits, true);
@@ -334,7 +322,7 @@ void GlossyReflections::RecordTrace(RenderGraph&              graph,
         shadeHits.SetShaderProgramName(NameID(fmt::format("GlossyShadeHits{}{}SP", suffix, bits)));
         shadeHits.SetPassTag("GlossyShadeHits");
         shadeHits.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
-        Bind(shadeHits, receiver, scene);
+        BindReceiver(shadeHits, receiver, scene);
         cache.Bind(shadeHits);
         voxelGI.BindHardwareRayInputs(shadeHits, false, true);
         voxelGI.BindLightingInputs(shadeHits, true);

@@ -54,7 +54,8 @@ LightingSources ScreenProbeGatherFeature::Record(RenderGraph&               grap
         {
             history.RecordSpecularGather(graph, voxelGI, scene, receiver, glossy, probes.specular, probes.tileArgs,
                                          probes.roughTiles, probes.glossyTiles);
-            history.m_glossy.RecordTrace(graph, voxelGI, scene, hybrid.m_worldCache, receiver, glossy, history.m_output[2]);
+            history.m_glossy.RecordTrace(graph, voxelGI, scene, hybrid.m_worldCache, receiver, probes, glossy,
+                                         history.m_output[2]);
         }
         history.m_recorded            = true;
         hybrid.m_outputSky            = hybrid.m_screenProbes.GetSky();

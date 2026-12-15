@@ -10,14 +10,21 @@ void main()
     {
         return;
     }
-    uint           i     = GlossyIndex(p);
-    GIDenoiseGuide guide = GlossyHistoryGuide(glossyCurrent[i]);
-    float          aniso = GlossyHistoryAnisotropy(glossyCurrent[i]);
+    // Only the owner of a cell may load its mutable slow signal and age.
+    // Passing a neighbor's entire history by value also loads those fields in SPIR-V.
+    uint           i = GlossyIndex(p);
+    float          aniso;
+    GIDenoiseGuide guide = GlossyUnpackGuide(glossyCurrent[i].position, glossyCurrent[i].normal, aniso);
     if (!GlossyReceiver(guide, aniso) || (aniso <= 0.0 && guide.roughness < glossy.control.w))
     {
         return;
     }
-    bool  stationary    = (glossy.extent.z & 3u) == 1u && GlossyViewDirectionsUnchanged();
+    bool stationary = (glossy.extent.z & 3u) == 1u && GlossyViewDirectionsUnchanged();
+    vec4 moments    = glossyCurrent[i].moments;
+    if (stationary && moments.z >= kGlossyHistoryFrames)
+    {
+        return;
+    }
     float planeLimit    = DenoisePlaneLimit(guide.position);
     vec3  centerLobe    = reflect(-DenoiseView(guide.position), guide.normal);
     vec4  lo            = glossyCurrent[i].fast;
@@ -31,10 +38,11 @@ void main()
             ivec2 q = p + ivec2(x, y);
             if (GlossyInView(q))
             {
-                uint           j          = GlossyIndex(q);
-                GIDenoiseGuide adjacent   = GlossyHistoryGuide(glossyCurrent[j]);
-                float          adjAniso   = GlossyHistoryAnisotropy(glossyCurrent[j]);
-                if (GlossyRoughSurfaceWeight(guide, aniso, adjacent, adjAniso, centerLobe, planeLimit, 0.35) > .25)
+                uint           j = GlossyIndex(q);
+                float          adjAniso;
+                GIDenoiseGuide adjacent = GlossyUnpackGuide(glossyCurrent[j].position, glossyCurrent[j].normal, adjAniso);
+                if (GlossyReceiver(adjacent, adjAniso)
+                    && GlossyRoughSurfaceWeight(guide, aniso, adjacent, adjAniso, centerLobe, planeLimit, 0.35) > .25)
                 {
                     vec4 sampleFast = glossyCurrent[j].fast;
                     lo              = min(lo, sampleFast);
@@ -48,24 +56,21 @@ void main()
             }
         }
     }
-    // The completed fast field and guides are immutable in this dispatch.
-    vec4  moments = glossyCurrent[i].moments;
-    vec4  slow    = glossyCurrent[i].slow;
-    float age     = moments.z;
-    // On an unchanged scene and view, fast-history excursions are pure sampling noise rather than lag.
+    vec4  slow = glossyCurrent[i].slow;
+    float age  = moments.z;
     if (!stationary)
     {
-        // The same tolerance as the retained lag test. A young pixel's moments understate its variance,
-        // and an absolute floor alone clamped bright pixels toward their four-frame history every frame.
-        float deviation =
-            max(max(.005, 3.0 * sqrt(max(0.0, moments.x - moments.w * moments.w))), .2 * GlossyLuma(glossyCurrent[i].fast.rgb));
-        vec4  tolerance  = vec4(max(vec3(deviation), .2 * glossyCurrent[i].fast.rgb), .25);
+        // Limit lag against the completed fast field. A young pixel's moments understate its variance.
+        vec3  fast       = glossyCurrent[i].fast.rgb;
+        float deviation  = max(max(.005, 3.0 * sqrt(max(0.0, moments.x - moments.w * moments.w))), .2 * GlossyLuma(fast));
+        vec4  tolerance  = vec4(max(vec3(deviation), .2 * fast), .25);
         vec4  delta      = clamp(slow, lo - tolerance, hi + tolerance) - slow;
         float confidence = max(GlossyLuma(abs(delta.rgb)) / (deviation + GlossyLuma(abs(delta.rgb))), abs(delta.a));
         slow             = slow + confidence * delta;
         age              = mix(moments.z, min(moments.z, 4.0), confidence);
     }
-    if (neighborCount >= 3u && (!stationary || age < kGlossyHistoryFrames))
+    // Retain isolated-sample rejection during parallax and for young histories.
+    if (neighborCount >= 3u)
     {
         float effRough = GlossyEffectiveRoughness(guide.roughness, aniso);
         float ceiling  = mix(4.0, 1.5, smoothstep(glossy.control.w, glossy.control.z, effRough));

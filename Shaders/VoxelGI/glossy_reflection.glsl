@@ -7,16 +7,19 @@
 #endif
 #include "ZenRender/Features/Shared/ScreenProbeGI.h"
 const float kGlossyEdgeResolve   = -2.0; // Render-target marker consumed by GlossyUncovered (mirror edges).
-const float kGlossyHistoryFrames = 12.0; // short history for rough or changing paths
+const float kGlossyHistoryFrames = float(ZEN_GLOSSY_HISTORY_FRAMES); // short history for rough or changing paths
 // One independent GGX sample per 4x4 receiver footprint, on the existing half-resolution lattice.
 const int kRoughProbeSampleStride = 2;
+#ifndef GLOSSY_CLEAR
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    uvec4 extent;     // grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), filter index
-    vec4  control;    // temporal, spatial, glossy threshold, mirror threshold
+    // Grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), unchanged view directions.
+    uvec4 extent;
+    vec4  control;    // can reuse history, spatial, glossy threshold, mirror threshold
     vec4  projection; // focal/ortho scale, perspective flag, indirect uncovered flag, uncovered threads per group
 }
 glossy;
+#endif
 struct GlossyHistory
 {
     uvec4 position;
@@ -27,7 +30,7 @@ struct GlossyHistory
 };
 // Spatial mass, first luminance moment, and the two sums of squared weights used to
 // estimate the effective number of observations of a temporally averaged signal.
-vec4 GlossyObservationMomentsVec(vec4 moments, float weight)
+vec4 GlossyObservationMoments(vec4 moments, float weight)
 {
     vec4 result = vec4(0);
     if (moments.z > 0.0 && weight > 0.0)
@@ -38,14 +41,12 @@ vec4 GlossyObservationMomentsVec(vec4 moments, float weight)
     }
     return result;
 }
-vec4 GlossyObservationMoments(GlossyHistory history, float weight)
+float GlossyEffectiveSampleCount(vec4 moments, out float relativePrecision)
 {
-    return GlossyObservationMomentsVec(history.moments, weight);
-}
-float GlossyEffectiveSampleCount(vec4 moments)
-{
-    float count = moments.z > 0.0 ? moments.x * moments.x / moments.z : 0.0;
-    return moments.w > 0.0 ? min(count, moments.y * moments.y / moments.w) : count;
+    float nominal     = moments.z > 0.0 ? moments.x * moments.x / moments.z : 0.0;
+    float count       = moments.w > 0.0 ? min(nominal, moments.y * moments.y / moments.w) : nominal;
+    relativePrecision = nominal > 0.0 ? count / nominal : 0.0;
+    return count;
 }
 #if defined(GLOSSY_CLAMP)
 #    define GLOSSY_ACCESS
@@ -54,11 +55,13 @@ float GlossyEffectiveSampleCount(vec4 moments)
 #else
 #    define GLOSSY_ACCESS readonly
 #endif
-#ifndef GLOSSY_UNCOVERED_READ
+#if defined(GLOSSY_HISTORY_WRITE) || defined(GLOSSY_HISTORY_READ) || defined(GLOSSY_CLAMP)
 layout(std430, set = 1, binding = 101) GLOSSY_ACCESS buffer GlossyCurrent
 {
     GlossyHistory glossyCurrent[];
 };
+#endif
+#if defined(GLOSSY_HISTORY_WRITE) || defined(GLOSSY_CLEAR)
 #    ifdef GLOSSY_CLEAR
 #        define GLOSSY_PREVIOUS writeonly
 #    else
@@ -238,16 +241,35 @@ GlossyHistory GlossyEmpty()
 #ifndef GLOSSY_CLEAR
 layout(set = 1, binding = 146) uniform sampler2D receiverAlbedo;
 
-GIDenoiseGuide GlossyGuide(ivec2 pixel)
+GIDenoiseGuide GlossyGuide(ivec2 pixel, vec4 surface)
 {
-    GIDenoiseGuide guide   = DenoiseGuide(pixel);
-    vec4           surface = texelFetch(receiverRoughness, pixel, 0);
+    GIDenoiseGuide guide = DenoiseGuide(pixel);
     if (GBufferHasCoat(surface))
     {
         guide.normal    = DecodeGBufferCoat(surface);
         guide.roughness = DecodeGBufferCoatRoughness(texelFetch(receiverAlbedo, pixel, 0).a);
     }
     return guide;
+}
+GIDenoiseGuide GlossyGuide(ivec2 pixel)
+{
+    return GlossyGuide(pixel, texelFetch(receiverRoughness, pixel, 0));
+}
+// HybridClampReflectionDirection lifts buried rays to the geometric horizon.
+// Use the original axis for both reconstructed and uncovered reflections. The
+// projected GGX slope tail is normalized to one at grazing. Scale the sky
+// escape weight together with the residual so lighting cannot add it back.
+void ApplyGlossyHorizon(GIDenoiseGuide guide, vec3 view, vec3 axis, float aniso, vec4 surface, inout vec4 radiance)
+{
+    float horizon = dot(axis, guide.geometric);
+    if (horizon < 0.0 && aniso <= 0.0 && guide.roughness >= glossy.control.w && !GBufferHasCoat(surface))
+    {
+        float nv        = dot(guide.normal, view);
+        float alignment = dot(guide.geometric, guide.normal);
+        vec3  slope     = nv * (guide.geometric - alignment * guide.normal) + alignment * (view - nv * guide.normal);
+        float width     = 2.0 * guide.roughness * guide.roughness;
+        radiance *= max(1.0 + horizon * inversesqrt(max(horizon * horizon + width * width * dot(slope, slope), 1e-12)), 0.0);
+    }
 }
 float GlossyMetallic(vec4 surface)
 {
@@ -259,27 +281,6 @@ GIDenoiseGuide GlossyUnpackGuide(uvec4 posId, uvec4 normInfo, out float outAniso
     outAniso     = surface.y;
     normInfo.z   = floatBitsToUint(surface.x);
     return DenoiseUnpackGuide(posId, normInfo);
-}
-GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history, bool includeRoughSamples)
-{
-    // Every R8 UNORM receiver roughness is exactly representable in UNORM16.
-    uvec4 normal         = history.normal;
-    vec2  surface        = unpackUnorm2x16(normal.z);
-    normal.z             = floatBitsToUint(surface.x);
-    GIDenoiseGuide guide = DenoiseUnpackGuide(history.position, normal);
-    if (!includeRoughSamples && surface.x >= glossy.control.z && surface.y == 0.0)
-    {
-        guide.identity = 0u;
-    }
-    return guide;
-}
-GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history)
-{
-    return GlossyHistoryGuide(history, false);
-}
-float GlossyHistoryAnisotropy(GlossyHistory history)
-{
-    return unpackUnorm2x16(history.normal.z).y;
 }
 float GlossyEffectiveRoughness(float roughness, float anisotropy)
 {
@@ -349,8 +350,7 @@ vec2 GlossyCoordinate(vec2 pixel)
 }
 bool GlossyViewDirectionsUnchanged()
 {
-    return hybrid.previousViewPosition == sceneUbo.viewPosition
-        && (sceneUbo.viewPosition.w >= .5 || hybrid.previousViewDirection.xyz == sceneUbo.lightInfo.yzw);
+    return glossy.extent.w != 0u;
 }
 bool GlossyReceiver(GIDenoiseGuide guide, float anisotropy)
 {
@@ -361,17 +361,9 @@ bool GlossyProbeSample(ivec2 tile, GIDenoiseGuide guide, float anisotropy)
     return (glossy.extent.z & 8u) != 0u && guide.identity != 0u && guide.roughness >= glossy.control.z && anisotropy == 0.0
         && all(equal(tile % kRoughProbeSampleStride, ivec2(0)));
 }
-bool GlossyReceiver(GIDenoiseGuide guide)
-{
-    return GlossyReceiver(guide, 0.0);
-}
 bool GlossyDeterministicMirror(GIDenoiseGuide guide, float anisotropy)
 {
     return anisotropy <= 0.0 && guide.roughness < glossy.control.w && hybrid.provider.x != 0u;
-}
-bool GlossyDeterministicMirror(GIDenoiseGuide guide)
-{
-    return GlossyDeterministicMirror(guide, 0.0);
 }
 bool GlossyHasReflectedLights()
 {
@@ -394,51 +386,6 @@ float GlossySlopeOverlap(float roughness0, float roughness1)
 // Curvature- and normal-map-aware surface weight for rough glossy receivers. Uses the midpoint
 // geometric plane test so chords on spheres agree with zero plane error, while allowing coplanar
 // normal-mapped surfaces to share sky-subtracted hit radiance and visibility cleanly.
-float GlossyRoughSurfaceWeightPreLobe(GIDenoiseGuide center,
-                                      float          centerAniso,
-                                      GIDenoiseGuide other,
-                                      float          otherAniso,
-                                      vec3           centerLobe,
-                                      vec3           sampleLobe,
-                                      float          planeLimit,
-                                      float          coplanarFloor,
-                                      bool           angularOverlap)
-{
-    float weight        = 0.0;
-    bool  centerIsAniso = centerAniso > 0.0;
-    bool  otherIsAniso  = otherAniso > 0.0;
-    if (center.identity != 0u && center.identity == other.identity && centerIsAniso == otherIsAniso
-        && (otherIsAniso || other.roughness >= glossy.control.w))
-    {
-        float geomCos = dot(center.geometric, other.geometric);
-        if (geomCos >= 0.6)
-        {
-            vec3  deltaPos = other.position - center.position;
-            vec3  midGeom  = center.geometric + other.geometric;
-            float midLenSq = dot(midGeom, midGeom);
-            float midPlane = midLenSq > 1e-6 ? abs(dot(deltaPos, midGeom * inversesqrt(midLenSq))) : planeLimit + 1.0;
-            if (midPlane <= planeLimit)
-            {
-                float effRough    = GlossyEffectiveRoughness(center.roughness, centerAniso);
-                float planeWeight = exp2((-midPlane * 1.44269504) / max(planeLimit * 0.5, 1e-8));
-                float roughWeight =
-                    (angularOverlap && !centerIsAniso)
-                        ? GlossySlopeOverlap(center.roughness, other.roughness)
-                        : exp2((-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0)
-                               * 1.44269504);
-                float normalCos    = max(dot(center.normal, other.normal), 0.0);
-                float lobeCos      = max(dot(centerLobe, sampleLobe), 0.0);
-                float coplanar     = smoothstep(0.95, 0.995, geomCos);
-                float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
-                float lobeWeight   = exp2((-(1.0 - lobeCos) * 1.44269504) / lobeWidth);
-                float geomWeight   = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
-                float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
-                weight             = planeWeight * roughWeight * geomWeight * mix(angularFloor, 1.0, normalCos * lobeWeight);
-            }
-        }
-    }
-    return weight;
-}
 float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
                                float          centerAniso,
                                GIDenoiseGuide other,
@@ -471,14 +418,30 @@ float GlossyRoughSurfaceWeight(GIDenoiseGuide center,
                         ? GlossySlopeOverlap(center.roughness, other.roughness)
                         : exp2((-abs(center.roughness - other.roughness) * 16.0 - abs(centerAniso - otherAniso) * 8.0)
                                * 1.44269504);
-                float normalCos    = max(dot(center.normal, other.normal), 0.0);
-                float lobeCos      = max(dot(centerLobe, sampleLobe), 0.0);
-                float coplanar     = smoothstep(0.95, 0.995, geomCos);
-                float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
-                float lobeWeight   = exp2((-(1.0 - lobeCos) * 1.44269504) / lobeWidth);
-                float geomWeight   = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
-                float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
-                weight             = planeWeight * roughWeight * geomWeight * mix(angularFloor, 1.0, normalCos * lobeWeight);
+                float normalCos  = max(dot(center.normal, other.normal), 0.0);
+                float lobeCos    = clamp(dot(centerLobe, sampleLobe), -1.0, 1.0);
+                float coplanar   = smoothstep(0.95, 0.995, geomCos);
+                float geomWeight = mix(max(geomCos * geomCos * geomCos, 0.0), 1.0, coplanar);
+                float angularWeight;
+                if (angularOverlap && !centerIsAniso)
+                {
+                    // Both texels represent filtered lobes. Approximate their combined
+                    // footprint by adding GGX median slope radii, up to the flat NDF.
+                    // D(theta/2) / D(0) then measures agreement of the reflected axes.
+                    float alpha    = min(1.0, effRough * effRough + other.roughness * other.roughness);
+                    float alpha2   = alpha * alpha;
+                    float sinHalf2 = 0.5 * (1.0 - lobeCos);
+                    float ratio    = alpha2 / max(mix(alpha2, 1.0, sinHalf2), 1e-12);
+                    angularWeight  = normalCos * ratio * ratio;
+                }
+                else
+                {
+                    float lobeWidth    = mix(max(effRough * effRough, 0.02), max(2.5 * effRough * effRough, 0.05), coplanar);
+                    float lobeWeight   = exp2((-(1.0 - max(lobeCos, 0.0)) * 1.44269504) / lobeWidth);
+                    float angularFloor = coplanar * coplanarFloor * smoothstep(0.10, 0.28, effRough);
+                    angularWeight      = mix(angularFloor, 1.0, normalCos * lobeWeight);
+                }
+                weight = planeWeight * roughWeight * geomWeight * angularWeight;
             }
         }
     }
