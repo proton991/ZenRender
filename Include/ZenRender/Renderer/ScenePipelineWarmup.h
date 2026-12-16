@@ -7,9 +7,10 @@
 namespace zen::rc
 {
 class RenderDevice;
+class PipelineBatch;
 struct VoxelGISettings;
 
-// Render-owner requests. Poll the same entry until it finishes before advancing.
+// A stock request can be added to a batch or polled directly for the serial control.
 struct ScenePipelineWarmup
 {
     enum class Type
@@ -22,7 +23,7 @@ struct ScenePipelineWarmup
     NameID program;
     Type   type{Type::Compute};
 
-    PipelinePreparationResult TryPrepare(RenderDevice& device) const;
+    PipelinePreparationResult TryPrepare(RenderDevice& device, PipelineBatch* batch = nullptr) const;
 };
 
 HeapVector<ScenePipelineWarmup> GetScenePipelineWarmups(const RenderDevice& device, const VoxelGISettings& settings);

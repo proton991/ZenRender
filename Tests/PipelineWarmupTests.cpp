@@ -1,4 +1,5 @@
 #include "Pipeline/PipelineCache.h"
+#include "ZenRender/Pipeline/PipelineBatch.h"
 #include "ZenRHI/TestSupport/FakeRHI.h"
 #include <gtest/gtest.h>
 #include <limits>
@@ -224,6 +225,11 @@ TEST(PipelineWarmup, ReusesAllKindsOnFreshDeviceAndReexportsIdenticalDescription
     work.states.dynamicStates = {};
     RHIShader* shaders[]{work.rays.Get(), work.graphics.Get(), work.compute.Get()};
     ASSERT_NE(work.compute->GetStableId(), firstId);
+    PipelineBatch              batch;
+    const PipelineWarmupResult scheduled = target.cache.ImportPipelineWarmup(bytes, shaders, configuration, &batch);
+    EXPECT_EQ(scheduled.resolved, 1u);
+    EXPECT_EQ(scheduled.unsupported, 2u);
+    EXPECT_TRUE(target.rhi.createdPipelines.empty());
     target.cache.SetPipelineWarmupCollection(true, configuration);
     const PipelineWarmupResult result = target.cache.ImportPipelineWarmup(bytes, shaders, configuration);
     ASSERT_EQ(result.status, PipelineWarmupStatus::eSuccess);

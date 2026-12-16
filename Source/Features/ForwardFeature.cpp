@@ -1,4 +1,5 @@
 #include "ZenRender/Features/ForwardFeature.h"
+#include "ZenRender/Pipeline/PipelineBatch.h"
 #include "ZenRender/Features/LightingFeature.h"
 #include "ZenRender/Features/ToneMappingFeature.h"
 #include "ZenRender/Features/DeferredLightingRenderer.h"
@@ -251,15 +252,23 @@ RHIGfxPipelineStates ForwardPipeline(sg::MeshTopology topology, bool writeDepth,
 } // namespace
 
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
-PipelinePreparationResult ForwardFeature::TryPrepareTransparency(RDGContext& context, RHIShader* shader, bool writeDepth)
+PipelinePreparationResult ForwardFeature::TryPrepareTransparency(RDGContext&    context,
+                                                                 RHIShader*     shader,
+                                                                 bool           writeDepth,
+                                                                 PipelineBatch* batch)
 {
     RHIRenderingLayout layout{};
     layout.AddColorRenderTarget(kForwardColorFormat, nullptr, RHIRenderTargetLoadOp::eLoad, RHIRenderTargetStoreOp::eStore, {},
                                 SampleCount::e1);
     layout.AddDepthStencilRenderTarget(DataFormat::eD32SFloat, nullptr, RHIRenderTargetLoadOp::eLoad,
                                        RHIRenderTargetStoreOp::eStore);
-    const RHIGfxPipelineStates states = ForwardPipeline(sg::MeshTopology::Triangles, writeDepth, false, true);
-    return context.TryPreparePipeline(RHIGfxPipelineCreateInfo{shader, states, &layout}, {});
+    const RHIGfxPipelineStates     states = ForwardPipeline(sg::MeshTopology::Triangles, writeDepth, false, true);
+    const RHIGfxPipelineCreateInfo info{shader, states, &layout};
+    if (batch)
+    {
+        batch->Add(info, {}, false);
+    }
+    return batch ? PipelinePreparationResult{PipelinePreparationStatus::ePending} : context.TryPreparePipeline(info, {});
 }
 #endif
 

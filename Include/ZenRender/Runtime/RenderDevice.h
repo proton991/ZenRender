@@ -11,6 +11,7 @@
 namespace zen::rc
 {
 class RendererServer;
+class PipelineBatch;
 
 // The caller owns these bindings through DispatchFrame. A null renderer submits
 // an empty frame, preserving the histories of a temporarily hidden view.
@@ -23,6 +24,7 @@ struct FrameRequest
     RDGDebugSnapshot*            capture{nullptr};
     bool                         precache{false};
     bool                         sceneDispatch{false}; // RDG metrics classification.
+    PipelineBatch*               pipelines{};
 };
 
 // ZEN_VERIFY* entry checks enforce programmer preconditions and abort in Release too.
@@ -84,7 +86,7 @@ public:
     // A successful precache discards the build and reports eDeclined.
     RenderFrameResult DispatchFrame(const FrameRequest& request);
 
-    bool PrecacheFrameGraph();
+    bool PrecacheFrameGraph(PipelineBatch* batch = nullptr);
 
     bool PollFrameSubmissions(bool wait = false);
 

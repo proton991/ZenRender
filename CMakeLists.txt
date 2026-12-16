@@ -47,6 +47,7 @@ add_library(ZenRenderRDG STATIC
     Source/RDG/RDGMetrics.cpp
     Source/RDG/RDGDebugSnapshot.cpp
     Source/Pipeline/PipelineCache.cpp
+    Source/Pipeline/PipelineBatch.cpp
     Source/Pipeline/PipelineWarmup.cpp)
 add_library(ZenRender::RDG ALIAS ZenRenderRDG)
 set_target_properties(ZenRenderRDG PROPERTIES EXPORT_NAME RDG)

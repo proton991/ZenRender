@@ -413,8 +413,17 @@ template <class Queue> PipelinePreparationResult PipelineCache::Prepare(Pipeline
             const RHIJobAdmissionResult admission = queue(ticket);
             if (m_trace)
             {
-                ZEN_LOG_INFO("Pipeline admission key={} live_key={} program={} type={} outcome={} us={}", TraceKey(key, shader),
-                             key.hash, shader.GetName(), key.words[0], int(admission.admission), TraceTime());
+                std::string fields;
+                if (key.words[0] == uint32_t(RHIPipelineType::eGraphics))
+                {
+                    for (uint32_t word : key.words)
+                    {
+                        fields += fmt::format("{:08x}", word);
+                    }
+                }
+                ZEN_LOG_INFO("Pipeline admission key={} live_key={} program={} type={} outcome={} us={} graphics_fields={}",
+                             TraceKey(key, shader), key.hash, shader.GetName(), key.words[0], int(admission.admission),
+                             TraceTime(), fields);
             }
             if (admission)
             {

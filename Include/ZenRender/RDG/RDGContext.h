@@ -106,7 +106,7 @@ public:
         return !m_registered || m_submissionBlocked || m_pRHIExecutor->AreSubmissionsBlocked();
     }
     RDGSubmission      Submit(RenderGraph& graph, RHIViewport* viewport = nullptr, const RDGSubmitOptions& options = {});
-    bool               Prepare(RenderGraph& graph);
+    bool               Prepare(RenderGraph& graph, PipelineBatch* batch = nullptr);
     bool               Poll(bool wait = false);
     bool               WaitForCompletion(const RDGSubmission& result);
     void               SetFrameNumber(uint64_t frame, RDGFrameRetirement* slot = nullptr);
@@ -155,12 +155,14 @@ public:
     PipelineWarmupStatus        ExportPipelineWarmup(HeapVector<uint8_t>& bytes) const;
     PipelineWarmupResult        ImportPipelineWarmup(std::span<const uint8_t>    bytes,
                                                      std::span<RHIShader* const> shaders,
-                                                     uint64_t                    configuration = 0);
+                                                     uint64_t                    configuration = 0,
+                                                     PipelineBatch*              batch         = nullptr);
 
 private:
     struct PendingSubmission;
     friend class RenderGraph;
     friend class RDGExecutor;
+    friend class PipelineBatch;
     friend class RDGPassCompiler;
     friend class RDGResourceManager;
     friend struct RDGSubmissionTestAccess;

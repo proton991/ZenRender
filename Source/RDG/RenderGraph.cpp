@@ -1364,7 +1364,7 @@ bool RDGExecutor::CompileGraph(RenderGraph* graph)
     return result;
 }
 
-bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
+bool RDGExecutor::CompileGraphInternal(RenderGraph* graph, PipelineBatch* batch)
 {
     bool valid                 = graph->Check(graph->m_executionState == RDGExecutionState::eRecorded
                                                   || graph->m_executionState == RDGExecutionState::eCompiled,
@@ -1453,11 +1453,22 @@ bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
                             graph->m_resourceManager.Resolve(desc.depthStencilOutput.texture)->pTexture;
                     }
 
+                    if (batch)
+                    {
+                        compiler.Collect(*batch, desc);
+                        continue;
+                    }
                     node->pCompiledPass = compiler.CompileGraphicsPass(desc);
                 }
                 else
                 {
-                    node->pCompiledPass = compiler.CompileDispatchPass(graph->m_pendingDispatchPassDescs[node->passDescIdx]);
+                    const RDGDispatchPassDesc& desc = graph->m_pendingDispatchPassDescs[node->passDescIdx];
+                    if (batch)
+                    {
+                        compiler.Collect(*batch, desc);
+                        continue;
+                    }
+                    node->pCompiledPass = compiler.CompileDispatchPass(desc);
                 }
 
                 if (node->pCompiledPass == nullptr)
@@ -1469,9 +1480,12 @@ bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
             }
         }
 
-        valid = valid && graph->ValidateCompiledGraph();
+        if (valid && !batch)
+        {
+            valid = graph->ValidateCompiledGraph();
+        }
 
-        if (valid)
+        if (valid && !batch)
         {
             graph->m_executionState = RDGExecutionState::eCompiled;
         }
@@ -1479,9 +1493,11 @@ bool RDGExecutor::CompileGraphInternal(RenderGraph* graph)
 
     // Materialization can select pooled objects with prior graphics state. Refresh placement
     // and initial boundaries, then revalidate that shared transient storage stays on one queue.
-    valid = valid && (!alreadyCompiled || graph->ValidateContents(m_resourceStateTracker)) && AttachGraphBarriers(graph);
-
-    valid = valid && graph->BuildSchedule(m_resourceStateTracker, graph->CanExecuteOnTransferQueue(m_resourceStateTracker));
+    if (!batch)
+    {
+        valid = valid && (!alreadyCompiled || graph->ValidateContents(m_resourceStateTracker)) && AttachGraphBarriers(graph);
+        valid = valid && graph->BuildSchedule(m_resourceStateTracker, graph->CanExecuteOnTransferQueue(m_resourceStateTracker));
+    }
 
     return valid;
 }
@@ -2124,9 +2140,9 @@ void RenderGraph::LabelPasses(size_t firstPass, NameID instance, uint64_t view)
 {
     for (size_t i = firstPass; i < m_nodes.size(); ++i)
     {
-        RDGPassNode& pass = *static_cast<RDGPassNode*>(m_nodes[i]);
+        RDGPassNode& pass    = *static_cast<RDGPassNode*>(m_nodes[i]);
         pass.featureInstance = instance;
-        pass.view = view;
+        pass.view            = view;
         if (pass.instanceLabel.IsNone())
         {
             pass.instanceLabel = instance;

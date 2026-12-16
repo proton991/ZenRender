@@ -20,6 +20,7 @@ class VoxelizerBase;
 class VoxelGIRenderer;
 class SceneShadowRenderer;
 class SceneResources;
+class PipelineBatch;
 struct RDGDebugSnapshot;
 class RenderOverlay;
 
@@ -51,7 +52,10 @@ public:
 
     // Scene targets are explicit. Presentation and UI use the native viewport separately.
     // drawScene=false keeps UI alive while the scene panel is hidden.
-    bool PrecacheSceneView(const RenderView& view, RenderOverlay* overlay = nullptr, RHIViewport* presentation = nullptr);
+    bool PrecacheSceneView(const RenderView& view,
+                           RenderOverlay*    overlay      = nullptr,
+                           RHIViewport*      presentation = nullptr,
+                           PipelineBatch*    batch        = nullptr);
 
     RenderFrameResult DispatchRenderWorkloads(const RenderView& view,
                                               RenderOverlay*    overlay      = nullptr,
@@ -162,7 +166,8 @@ private:
                                             bool              drawScene,
                                             RHIViewport*      presentation,
                                             RDGDebugSnapshot* capture,
-                                            bool              precache);
+                                            bool              precache,
+                                            PipelineBatch*    batch = nullptr);
 
     void DestroyVoxelGIResources();
     void CreateVoxelGIResources();

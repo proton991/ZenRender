@@ -1,4 +1,5 @@
 #include "Pipeline/PipelineCache.h"
+#include "ZenRender/Pipeline/PipelineBatch.h"
 #include "ZenFoundation/Utils/MetricsLogger.h"
 #include "ZenRHI/RHICommon.h"
 #include "ZenRHI/RHIResource.h"
@@ -143,6 +144,41 @@ bool RDGPassCompiler::Check(bool condition, RDGErrorCode code, std::string_view 
     }
 
     return result;
+}
+
+static RHIRayTracingPipelineCreateInfo RayPipeline(const RDGDispatchPassDesc& desc)
+{
+    RHIRayTracingPipelineCreateInfo info;
+    info.pShader = desc.shader;
+    info.groups.assign(desc.GetShaderGroups().begin(), desc.GetShaderGroups().end());
+    info.maxRecursionDepth = desc.GetMaxRecursionDepth();
+    return info;
+}
+
+void RDGPassCompiler::Collect(PipelineBatch& batch, const RDGGraphicsPassDesc& desc)
+{
+    RHIRenderingLayout layout{};
+    FillRenderingLayout(&layout, desc);
+    RHIGfxPipelineCreateInfo info{desc.shader, desc.pipelineStates, &layout};
+    batch.Add(info);
+    for (const RDGGraphicsPipelineVariant& variant : desc.pipelineVariants)
+    {
+        info.pShader                            = variant.shader;
+        info.states.rasterizationState.cullMode = variant.cullMode;
+        batch.Add(info);
+    }
+}
+
+void RDGPassCompiler::Collect(PipelineBatch& batch, const RDGDispatchPassDesc& desc)
+{
+    if (desc.GetPipelineType() == RHIPipelineType::eRayTracing)
+    {
+        batch.Add(RayPipeline(desc));
+    }
+    else if (desc.shader)
+    {
+        batch.Add(*desc.shader);
+    }
 }
 
 RDGGraphicsPass* RDGPassCompiler::CompileGraphicsPass(const RDGGraphicsPassDesc& desc)
@@ -330,11 +366,8 @@ RDGDispatchPass* RDGPassCompiler::CompileDispatchPass(const RDGDispatchPassDesc&
 
                     if (rayTracing)
                     {
-                        RHIRayTracingPipelineCreateInfo info;
-                        info.pShader = shader;
-                        info.groups.assign(desc.GetShaderGroups().begin(), desc.GetShaderGroups().end());
-                        info.maxRecursionDepth  = desc.GetMaxRecursionDepth();
-                        pComputePass->pPipeline = m_context->m_pipelines->GetOrCreateRayTracingPipeline(info, timings.enabled);
+                        pComputePass->pPipeline =
+                            m_context->m_pipelines->GetOrCreateRayTracingPipeline(RayPipeline(desc), timings.enabled);
                     }
                     else
                     {

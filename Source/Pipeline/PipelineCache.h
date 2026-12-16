@@ -67,9 +67,11 @@ public:
     PipelineWarmupStatus ExportPipelineWarmup(HeapVector<uint8_t>& bytes) const;
     PipelineWarmupResult ImportPipelineWarmup(std::span<const uint8_t>    bytes,
                                               std::span<RHIShader* const> shaders,
-                                              uint64_t                    configuration = 0);
+                                              uint64_t                    configuration = 0,
+                                              PipelineBatch*              batch         = nullptr);
 
 private:
+    friend class PipelineBatch;
     friend struct PipelineCacheTestAccess;
     using Specializations = HashMap<uint32_t, RHIShaderSpecializationValue>;
 
@@ -130,6 +132,7 @@ private:
     void            Collect(const PipelineKey& key, const RHIShader& shader);
 
     static constexpr size_t   kPipelineCacheCapacity  = 256;
+    static constexpr size_t   kPendingCapacity        = 32;
     static constexpr size_t   kFailedPipelineCapacity = 64;
     static constexpr uint32_t kMaxPipelineRetryShift  = 8;
     using ResidentCache                               = LRUCache<PipelineKey, Entry, PipelineKeyHasher>;
@@ -154,7 +157,7 @@ private:
     FailureCache                      m_failedPipelines{kFailedPipelineCapacity};
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
     // Never evict an unconsumed ticket to admit another request.
-    PendingCache m_pending{32};
+    PendingCache m_pending{kPendingCapacity};
 #endif
 
     bool                             m_trace{};

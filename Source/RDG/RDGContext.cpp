@@ -95,9 +95,12 @@ void RDGContext::SetAsyncCompute(bool enabled)
     m_loggedAsyncComputeSubmission = false;
 }
 
-bool RDGContext::Prepare(RenderGraph& graph)
+bool RDGContext::Prepare(RenderGraph& graph, PipelineBatch* batch)
 {
-    return !AreSubmissionsBlocked() && m_rdgExecutor.Prepare(&graph);
+    // A collection pass is discarded by PrecacheFrameGraph. It never transitions
+    // to compiled and cannot be submitted with unresolved pipelines.
+    return !AreSubmissionsBlocked()
+        && (batch ? m_rdgExecutor.CompileGraphInternal(&graph, batch) : m_rdgExecutor.Prepare(&graph));
 }
 
 RDGSubmission RDGContext::Submit(RenderGraph& graph, RHIViewport* viewport, const RDGSubmitOptions& options)
@@ -398,9 +401,10 @@ PipelineWarmupStatus RDGContext::ExportPipelineWarmup(HeapVector<uint8_t>& bytes
 
 PipelineWarmupResult RDGContext::ImportPipelineWarmup(std::span<const uint8_t>    bytes,
                                                       std::span<RHIShader* const> shaders,
-                                                      uint64_t                    configuration)
+                                                      uint64_t                    configuration,
+                                                      PipelineBatch*              batch)
 {
-    return m_pipelines ? m_pipelines->ImportPipelineWarmup(bytes, shaders, configuration) : PipelineWarmupResult{};
+    return m_pipelines ? m_pipelines->ImportPipelineWarmup(bytes, shaders, configuration, batch) : PipelineWarmupResult{};
 }
 
 void RDGContext::CompleteSubmission(PendingSubmission& pending, const RHIBatchResult& result)

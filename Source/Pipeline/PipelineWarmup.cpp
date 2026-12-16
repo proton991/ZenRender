@@ -1,4 +1,5 @@
 #include "PipelineCache.h"
+#include "ZenRender/Pipeline/PipelineBatch.h"
 #include "PipelineFields.h"
 #include "ZenRHI/DynamicRHI.h"
 #include <bit>
@@ -407,7 +408,8 @@ void Warm(PipelineCache&        cache,
           Description&          description,
           RHIShader*            shader,
           const RHIGPUInfo&     gpu,
-          PipelineWarmupResult& result)
+          PipelineWarmupResult& result,
+          PipelineBatch*        batch)
 {
     if (shader == nullptr)
     {
@@ -416,6 +418,24 @@ void Warm(PipelineCache&        cache,
     else if (!Supported(description, *shader, gpu))
     {
         ++result.unsupported;
+    }
+    else if (batch)
+    {
+        // Optional replay may not introduce work on the presentation thread.
+        if (description.type == RHIPipelineType::eCompute)
+        {
+            batch->Add(*shader, false);
+            ++result.resolved;
+        }
+        else if (description.type == RHIPipelineType::eGraphics && description.constants.empty())
+        {
+            batch->Add({shader, description.states, &description.layout}, {}, false);
+            ++result.resolved;
+        }
+        else
+        {
+            ++result.unsupported;
+        }
     }
     else
     {
@@ -538,7 +558,8 @@ PipelineWarmupStatus PipelineCache::ExportPipelineWarmup(HeapVector<uint8_t>& by
 
 PipelineWarmupResult PipelineCache::ImportPipelineWarmup(std::span<const uint8_t>    bytes,
                                                          std::span<RHIShader* const> shaders,
-                                                         uint64_t                    configuration)
+                                                         uint64_t                    configuration,
+                                                         PipelineBatch*              batch)
 {
     PipelineWarmupResult    result;
     HeapVector<Description> descriptions;
@@ -573,7 +594,7 @@ PipelineWarmupResult PipelineCache::ImportPipelineWarmup(std::span<const uint8_t
         const RHIGPUInfo& gpu = m_rhi.QueryGPUInfo();
         for (Description& description : descriptions)
         {
-            Warm(*this, description, resolved.find(description.digest)->second, gpu, result);
+            Warm(*this, description, resolved.find(description.digest)->second, gpu, result, batch);
         }
     }
     return result;

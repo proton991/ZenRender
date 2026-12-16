@@ -220,7 +220,10 @@ void RendererServer::DestroyVoxelGIResources()
     m_voxelizer.Reset();
 }
 
-bool RendererServer::PrecacheSceneView(const RenderView& view, RenderOverlay* overlay, RHIViewport* presentation)
+bool RendererServer::PrecacheSceneView(const RenderView& view,
+                                       RenderOverlay*    overlay,
+                                       RHIViewport*      presentation,
+                                       PipelineBatch*    batch)
 {
     bool ready = m_renderer && m_pScene && m_skybox->PrepareEnvironment(m_pScene->GetEnvTexture());
     if (ready && m_renderOption == RenderOption::eVoxelGI && m_giSettings.cone.GetHardwareFeatureMask() != 0
@@ -241,7 +244,7 @@ bool RendererServer::PrecacheSceneView(const RenderView& view, RenderOverlay* ov
     if (ready)
     {
         // Compiling the view leaves temporal histories at their pre-frame generation.
-        const RenderFrameResult result = PrepareOrDispatchView(view, overlay, true, presentation, nullptr, true);
+        const RenderFrameResult result = PrepareOrDispatchView(view, overlay, true, presentation, nullptr, true, batch);
         ready                          = result == RenderFrameResult::eDeclined || result == RenderFrameResult::eSuspended;
     }
     ready = ready && m_device.PrepareForResourceReconfiguration();
@@ -262,7 +265,8 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
                                                         bool              drawScene,
                                                         RHIViewport*      presentation,
                                                         RDGDebugSnapshot* capture,
-                                                        bool              precache)
+                                                        bool              precache,
+                                                        PipelineBatch*    batch)
 {
     presentation                = presentation != nullptr ? presentation : m_device.GetMainViewport();
     RenderView view             = requestedView;
@@ -338,6 +342,7 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
             FrameRequest      request{m_renderer.Get(), view.historyId, inputs, presentation};
             request.capture       = renderScene ? capture : nullptr;
             request.precache      = precache;
+            request.pipelines     = batch;
             request.sceneDispatch = renderScene;
             result                = m_device.DispatchFrame(request);
         }
@@ -395,7 +400,7 @@ RenderFrameResult RendererServer::PrepareOrDispatchView(const RenderView& reques
 
     // Only the successfully prepared view may initialize its histories. This
     // separate upload must follow every owner's disposition of the precache.
-    if (precache && lightingRecorded && result == RenderFrameResult::eDeclined)
+    if (precache && !batch && lightingRecorded && result == RenderFrameResult::eDeclined)
     {
         HybridGIRenderer* hybrid = m_lighting->GetHybridGI();
         if (hybrid && hybrid->GetScreenProbeCount() != 0

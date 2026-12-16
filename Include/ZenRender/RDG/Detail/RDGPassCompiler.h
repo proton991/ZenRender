@@ -79,11 +79,14 @@ struct RDGTransferPass : RDGCompiledPass
 
 // Create RDGPass
 // Create RDGResources && declare resource accesses in RDG
+class PipelineBatch;
 class RDGPassCompiler
 {
 public:
     explicit RDGPassCompiler(RDGContext* context, RenderGraph* pRDG) : m_context(context), m_pRDG(pRDG) {}
 
+    static void      Collect(PipelineBatch& batch, const RDGGraphicsPassDesc& desc);
+    static void      Collect(PipelineBatch& batch, const RDGDispatchPassDesc& desc);
     RDGGraphicsPass* CompileGraphicsPass(const RDGGraphicsPassDesc& desc);
 
     RDGDispatchPass* CompileDispatchPass(const RDGDispatchPassDesc& desc);

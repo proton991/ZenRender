@@ -12,6 +12,7 @@ class RHIShader;
 
 namespace zen::rc
 {
+class PipelineBatch;
 // Repeat TryPreparePipeline with the same description to poll. Busy means
 // capacity was exhausted before admission. A failed recipe may be retried.
 enum class PipelinePreparationStatus
@@ -53,6 +54,7 @@ struct PipelineWarmupResult
 {
     PipelineWarmupStatus status{PipelineWarmupStatus::eNoData};
     uint32_t             warmed{0};
+    uint32_t             resolved{0};
     uint32_t             missingShaders{0};
     uint32_t             unsupported{0};
     uint32_t             failed{0};

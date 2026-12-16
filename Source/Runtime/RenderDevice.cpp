@@ -293,7 +293,7 @@ RenderFrameResult RenderDevice::DispatchFrame(const FrameRequest& request)
             {
                 if (request.precache)
                 {
-                    result = PrecacheFrameGraph() ? RenderFrameResult::eDeclined : RenderFrameResult::eFailed;
+                    result = PrecacheFrameGraph(request.pipelines) ? RenderFrameResult::eDeclined : RenderFrameResult::eFailed;
                 }
                 else
                 {
@@ -305,10 +305,10 @@ RenderFrameResult RenderDevice::DispatchFrame(const FrameRequest& request)
     return AreSubmissionsBlocked() ? RenderFrameResult::eBlocked : result;
 }
 
-bool RenderDevice::PrecacheFrameGraph()
+bool RenderDevice::PrecacheFrameGraph(PipelineBatch* batch)
 {
     // Reuse the pipeline cache and frame resource pool without recording or submitting scene commands.
-    const bool prepared = m_context->Prepare(*m_frameRDG);
+    const bool prepared = m_context->Prepare(*m_frameRDG, batch);
     const bool reset    = m_frameRDG->Reset();
     return prepared && reset;
 }

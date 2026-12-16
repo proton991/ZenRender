@@ -7,6 +7,7 @@
 
 namespace zen::rc
 {
+class PipelineBatch;
 class RDGContext;
 struct RDGCompiledPass;
 struct RDGGraphicsPass;
@@ -273,7 +274,7 @@ private:
 
     bool CompileGraph(RenderGraph* pGraph);
 
-    bool CompileGraphInternal(RenderGraph* pGraph);
+    bool CompileGraphInternal(RenderGraph* pGraph, PipelineBatch* batch = nullptr);
 
     bool AttachGraphBarriers(RenderGraph* pGraph);
 

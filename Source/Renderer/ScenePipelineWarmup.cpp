@@ -2,6 +2,7 @@
 
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
 #    include "ZenRender/Features/ForwardFeature.h"
+#    include "ZenRender/Pipeline/PipelineBatch.h"
 #    include "ZenRender/Features/GI/HybridGIRenderer.h"
 #    include "ZenRender/Features/GI/VoxelGIRenderer.h"
 #    include "ZenRender/Runtime/RenderDevice.h"
@@ -24,7 +25,8 @@ HeapVector<ScenePipelineWarmup> GetScenePipelineWarmups(const RenderDevice& devi
     {
         for (RayTransmissionMode mode : {RayTransmissionMode::Binary, RayTransmissionMode::Thin, RayTransmissionMode::Volume})
         {
-            const char* suffix = RayTransmissionShaderSuffix(mode);
+            const size_t start  = requests.size();
+            const char*  suffix = RayTransmissionShaderSuffix(mode);
             if (settings.worldRadianceCache)
             {
                 requests.push_back({NameID(fmt::format("WorldCacheShade{}{}{}SP", suffix, wave, bits))});
@@ -42,24 +44,37 @@ HeapVector<ScenePipelineWarmup> GetScenePipelineWarmups(const RenderDevice& devi
                 requests.push_back({full, Type::ForwardTransmission});
                 requests.push_back({basic, Type::ForwardBlend});
             }
+            if (device.GetRHI().GetDeviceDesc().PipelineTracing())
+            {
+                for (size_t i = start; i < requests.size(); ++i)
+                {
+                    ZEN_LOG_INFO("Pipeline stock program={} transmission={} state={}", requests[i].program.CStr(),
+                                 *suffix ? suffix : "Volume", int(requests[i].type));
+                }
+            }
         }
     }
     return requests;
 }
 
-PipelinePreparationResult ScenePipelineWarmup::TryPrepare(RenderDevice& device) const
+PipelinePreparationResult ScenePipelineWarmup::TryPrepare(RenderDevice& device, PipelineBatch* batch) const
 {
     PipelinePreparationResult result;
     const ShaderProgram*      source  = device.GetShaderProgramManager().RequestShaderProgram(program);
     RHIShader*                shader  = source ? source->GetShader() : nullptr;
     RDGContext&               context = device.GetRDGContext();
-    if (shader && type == Type::Compute)
+    if (shader && batch && type == Type::Compute)
+    {
+        batch->Add(*shader, false);
+        result.status = PipelinePreparationStatus::ePending;
+    }
+    else if (shader && type == Type::Compute)
     {
         result = context.TryPreparePipeline(RHIComputePipelineCreateInfo{shader});
     }
     else if (shader)
     {
-        result = ForwardFeature::TryPrepareTransparency(context, shader, type == Type::ForwardTransmission);
+        result = ForwardFeature::TryPrepareTransparency(context, shader, type == Type::ForwardTransmission, batch);
     }
     return result;
 }

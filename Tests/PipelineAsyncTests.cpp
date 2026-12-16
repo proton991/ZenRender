@@ -1,4 +1,5 @@
 #include "ZenRender/RDG/RDGContext.h"
+#include "ZenRender/Pipeline/PipelineBatch.h"
 #include "ZenRHI/TestSupport/FakeRHI.h"
 #include <gtest/gtest.h>
 
@@ -44,6 +45,35 @@ TEST(PipelinePreparation, RepeatedPollAndLiveUseJoinOneJob)
     EXPECT_EQ(device.context.GetOrCreateComputePipeline(info.pShader), pipeline);
     EXPECT_EQ(device.backend->pipelineCount, 1u);
     EXPECT_EQ(device.context.GetPipelineCacheMetrics().creations, 1u);
+}
+
+TEST(PipelinePreparation, BatchDeduplicatesStockAndViewAndYieldsAtCapacity)
+{
+    PipelineDevice device;
+    ASSERT_TRUE(device.HoldWorker());
+    PipelineBatch      batch;
+    RHIRenderingLayout layout;
+    layout.SetRenderArea(0, 0, 512, 256);
+    RHIGfxPipelineCreateInfo info{device.shader.Get(), {}, &layout};
+    for (uint32_t i = 0; i < 33; ++i)
+    {
+        info.states.rasterizationState.lineWidth = float(i + 1);
+        batch.Add(info);
+    }
+    batch.MarkStock();
+    batch.Add(info, {}, false);
+    const PipelineProgress progress = batch.Poll(device.context, 32, 64);
+    EXPECT_EQ(progress.total, 33u);
+    EXPECT_EQ(progress.pending, 32u);
+    EXPECT_FALSE(progress.RequiredReady());
+    device.gate.Open();
+    device.executor.FlushRHIThread();
+    batch.Poll(device.context, 32, 64);
+    device.executor.FlushRHIThread();
+    const PipelineProgress complete = batch.Poll(device.context, 32, 64);
+    EXPECT_TRUE(complete.RequiredReady());
+    EXPECT_EQ(complete.stockReady, 1u);
+    EXPECT_EQ(device.backend->pipelineCount, 33u);
 }
 
 TEST(PipelinePreparation, InlineGraphicsAndRayTracingShareLiveKeys)
