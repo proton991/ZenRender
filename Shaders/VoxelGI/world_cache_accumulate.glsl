@@ -47,12 +47,12 @@ uint WorldBeginSample(vec3 position, vec3 geometric, vec3 shadingNormal, out uin
     else
     {
         uint index = atomicAdd(worldCells[slot].samples, 1u);
-        ordinal    = cacheResolved[slot * GI_CACHE_RECORDS].z + index;
+        ordinal    = worldCells[slot].resolvedCount + index;
         if (index >= kWorldSamples)
         {
             slot = kNoWorldCell;
         }
-        else if (index == 0u && cacheResolved[slot * GI_CACHE_RECORDS].z == 0u)
+        else if (index == 0u && worldCells[slot].resolvedCount == 0u)
         {
             // Snapshot yesterday's parent in fill. Resolve must never read a
             // neighboring record another resolve invocation is updating.
@@ -60,7 +60,7 @@ uint WorldBeginSample(vec3 position, vec3 geometric, vec3 shadingNormal, out uin
             uint parent = WorldFind(position, geometric, level + 1, ivec3(0));
             if (parent != kNoWorldCell)
             {
-                uint age                   = min(cacheResolved[parent * GI_CACHE_RECORDS].w, 255u);
+                uint age                   = min(worldCells[parent].age, 255u);
                 worldCells[slot].historyWeight = age;
                 for (uint axis = 0u; axis < GI_CACHE_RECORDS && age != 0u; ++axis)
                 {

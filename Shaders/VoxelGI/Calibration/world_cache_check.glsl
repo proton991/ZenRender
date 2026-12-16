@@ -22,11 +22,13 @@ void main()
         uint parent = CacheClaim(CacheCellKey(point, normal, 1));
         for (uint axis = 0u; axis < WORLD_SEED_RECORD; ++axis)
         {
-            cacheResolved[parent * GI_CACHE_RECORDS + axis] = uvec4(CachePack(vec3(axis == 4u ? 2.0 : 0.0)), 128u, 128u);
+            cacheResolved[parent * GI_CACHE_RECORDS + axis] = CachePack(vec3(axis == 4u ? 2.0 : 0.0));
         }
-        cacheResolved[parent * GI_CACHE_RECORDS + WORLD_NORMAL_RECORD] = uvec4(CachePack(normal * .5 + .5), 128u, 128u);
-        cacheStats.z                                                   = 1u;
-        worldCells[parent].lastSample                                  = worldCache.schedule.x;
+        cacheResolved[parent * GI_CACHE_RECORDS + WORLD_NORMAL_RECORD] = CachePack(normal * .5 + .5);
+        cacheStats.z                     = 1u;
+        worldCells[parent].lastSample    = worldCache.schedule.x;
+        worldCells[parent].resolvedCount = 128u;
+        worldCells[parent].age           = 128u;
         memoryBarrierBuffer();
         bool exact, usable;
         vec3 prior = WorldLookup(point, normal, normal, exact, usable);
@@ -37,6 +39,10 @@ void main()
         WorldProject(slot, vec3(1, 0, 0), vec3(4, 0, 0));
         uint same    = WorldBeginSample(point + normal * CacheCellSize(0) * .2, normal, normal, ordinal);
         results[0].w = float(slot == same && slot != kNoWorldCell);
+        // The child has snapshotted its prior. Leave only the fine cell available
+        // for seed lookup until operation 2 explicitly supplies a mature parent.
+        worldCells[parent].resolvedCount = 0u;
+        worldCells[parent].age           = 0u;
         // A directional beam and a uniform hemisphere remain distinguishable at
         // a tilted shading normal, even though both are stored in six axis records.
         vec3 geometric = vec3(0, -1, 0), beam = normalize(vec3(0, -1, 1)), receiver = normalize(vec3(0, -1, -1));
@@ -67,7 +73,9 @@ void main()
             float perpendicular = WorldWeightedSeed(point, normal, vec3(1, 0, 0), seed);
             results[6]          = vec4(aligned, perpendicular, seed.xy);
             uint parent         = WorldFind(point, normal, 1, ivec3(0));
-            cacheResolved[parent * GI_CACHE_RECORDS + WORLD_SEED_RECORD] = uvec4(CachePack(vec3(.5)), 8u, 8u);
+            cacheResolved[parent * GI_CACHE_RECORDS + WORLD_SEED_RECORD] = CachePack(vec3(.5));
+            worldCells[parent].resolvedCount = 8u;
+            worldCells[parent].age           = 8u;
             memoryBarrierBuffer();
             bool parentUsed;
             bool warm  = WorldIndirect(point, normal, normal, 3u, seedValue, parentUsed);
@@ -76,7 +84,7 @@ void main()
         uint slot  = WorldFind(point, normal, 0, ivec3(0));
         results[2] = slot == kNoWorldCell
                        ? vec4(0)
-                       : vec4(CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS]).x, cacheResolved[slot * GI_CACHE_RECORDS].w,
-                              cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].samples);
+                       : vec4(CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS]).x, worldCells[slot].age,
+                              worldCells[slot].resolvedCount, worldCells[slot].samples);
     }
 }

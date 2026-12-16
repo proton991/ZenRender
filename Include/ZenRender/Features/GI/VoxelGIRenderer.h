@@ -103,7 +103,11 @@ struct VoxelGISettings : PixelGatherControls
     // (Docs/HybridGI/LumenHistories.md). Light edits fade through it; nothing shortens or resets it.
     uint32_t worldCacheHistory{8};
     uint32_t worldCacheUnusedFrames{240};
-    bool     screenProbeGI{false}; // Native-resolution gather from world-anchored screen probes.
+    // Persistent table and lighting data. 768 MiB fits 2^21 cells even with both pixel seed records.
+    uint32_t worldCacheBudgetMiB{768}; // Zero lets the device and path budgets alone limit capacity.
+    bool     screenProbeGI{false};     // Native-resolution gather from world-anchored screen probes.
+    bool     fastProbeGather{false};   // Tent reconstruction and single-ray mirror coverage at native resolution.
+    bool     sampleLocalLights{false}; // Bound deferred local shadow queries on the screen probe RT pipeline.
     // Maximum number of frames averaged at an anchored screen probe.
     static constexpr uint32_t kMinAnchoredProbeHistoryFrames = 1u;
     static constexpr uint32_t kMaxAnchoredProbeHistoryFrames = 128u;

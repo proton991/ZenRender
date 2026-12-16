@@ -501,9 +501,10 @@ void main()
                 // Test reflected depth against one projected texel. Lighting noise must
                 // not switch a fixed footprint between interpolation and edge tracing.
                 float projectedDepth =
-                    glossy.projection.y > 0.5 ? length(guide.position - sceneUbo.viewPosition.xyz) + nearHit : 1.0;
+                    glossy.projection.y > 0.0 ? length(guide.position - sceneUbo.viewPosition.xyz) + nearHit : 1.0;
+                float scale  = glossy.projection.y > 0.0 ? glossy.projection.y : glossy.projection.x;
                 refineMirror = refineMirror || minMirrorNormCos < 0.9999 || (nearHit == 0.0 && farHit > 0.0)
-                            || (farHit - nearHit) * glossy.projection.x > projectedDepth;
+                            || (farHit - nearHit) * scale > projectedDepth;
             }
             else if (roughTap && allSameRough && minGeomCos < 0.998 && glossyWeight > .001)
             {
@@ -720,7 +721,10 @@ void main()
             (receiver && useProbeSpecular)
             || (hasGlossy && (aniso > 0.0 || guide.roughness >= glossy.control.w) && (glossy.extent.z & 4u) != 0u);
 #    endif
-        bool edgeResolve = mirror && (refineMirror || !hasGlossy) && isGlossyReceiver;
+        // Fast reconstruction keeps compatible lattice observations. A missing mirror
+        // still enters the ordinary single-ray list instead of measuring subpixel coverage.
+        bool edgeResolve = (screenProbe.gatherFlags & ZEN_SCREEN_PROBE_FAST_GATHER) == 0u
+                        && mirror && (refineMirror || !hasGlossy) && isGlossyReceiver;
 #endif
         // Compact sources test the geometric horizon directly. Apply the lobe's
         // visibility only to reconstructed radiance, after updating incident history.

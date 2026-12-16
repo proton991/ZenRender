@@ -59,7 +59,8 @@ ScreenProbeLighting ScreenProbeFeature::Record(RenderGraph& graph, const GIGathe
         const bool classifySpecTiles           = history.m_useSpecular && history.m_pixelHistory[0].guide != nullptr
                                               && history.m_pixelHistory[0].reflectionColor != nullptr;
         history.m_uniforms.gatherFlags         = (history.m_pixelHistory[0].guide != nullptr ? 1u : 0u)
-                                               | (history.m_useSpecular ? 4u : 0u) | (classifySpecTiles ? 8u : 0u);
+                                               | (history.m_useSpecular ? 4u : 0u) | (classifySpecTiles ? 8u : 0u)
+                                               | (settings.fastProbeGather ? ZEN_SCREEN_PROBE_FAST_GATHER : 0u);
         const CameraLightSettings& cameraLight = scene.GetCameraLight();
         history.m_recordedReflectionSources    = settings.analyticLighting
                                                    ? (scene.GetLights().GetStructureRevision() << 1u)

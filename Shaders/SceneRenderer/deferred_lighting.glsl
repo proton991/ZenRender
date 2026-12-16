@@ -57,34 +57,7 @@ vec3 captureDiffuseBounced = vec3(0), captureDiffuseEscaped = vec3(0);
 #ifdef HYBRID_GI
 #    include "../VoxelGI/hybrid_composition.glsl"
 #endif
-const float PI = 3.14159265359;
-
-// ---------- PBR Helpers ----------
-float DistributionGGX(vec3 N, vec3 H, float roughness)
-{
-    float a      = roughness * roughness;
-    float a2     = a * a;
-    float NdotH  = max(dot(N, H), 0.0);
-    float NdotH2 = NdotH * NdotH;
-    float denom  = (NdotH2 * (a2 - 1.0) + 1.0);
-    denom        = PI * denom * denom;
-    return a2 / max(denom, 1e-12);
-}
-
-// Height-correlated Smith GGX visibility: G / (4 * NdotV * NdotL).
-float VisibilitySmithGGX(float NdotV, float NdotL, float roughness)
-{
-    float a  = roughness * roughness;
-    float a2 = a * a;
-    float gv = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
-    float gl = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
-    return 0.5 / max(gv + gl, 1e-6);
-}
-
-vec3 FresnelSchlick(float cosTheta, vec3 F0)
-{
-    return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
-}
+#include "deferred_direct.glsl"
 
 vec3 IBLSpecularResponse(vec3 f0, vec2 brdf)
 {
@@ -147,17 +120,9 @@ void main()
     // Preserve scene depth for forward-rendered light markers.
     gl_FragDepth       = depth;
 
-    vec4  mr           = SURFACE_SAMPLE(metallicRoughnessMap);
-    float metallic     = clamp(mr.r, 0.0, 1.0);
-    float roughness    = clamp(mr.g, 0.02, 1.0);
-    float envRoughness = clamp(mr.g, 0.001, 1.0);
-
-    vec3 V =
-        sceneUbo.viewPosition.w < 0.5 ? normalize(sceneUbo.lightInfo.yzw) : normalize(sceneUbo.viewPosition.xyz - worldPos);
-    float NdotV          = max(dot(N, V), 0.001);
-    vec3  F0             = mix(vec3(0.04), albedo, metallic);
-    float singleEss      = SmithGGXDirectionalAlbedo(NdotV, roughness);
-    vec3  specEnergyComp = vec3(1.0) + F0 * ((1.0 - singleEss) / singleEss);
+    vec4         mr           = SURFACE_SAMPLE(metallicRoughnessMap);
+    DeferredBRDF material     = DeferredMaterial(worldPos, N, albedo, mr.rg);
+    float        envRoughness = clamp(mr.g, 0.001, 1.0);
 
     // ---------- Direct Lighting ----------
     vec3 Lo = vec3(0.0);
@@ -169,11 +134,14 @@ void main()
 #endif
     int lightCount = int(sceneUbo.lightInfo.x);
 #ifdef PIPELINE_SHADOWS
-    // ReceiverVisibility marks both contributing binary and fractional lights in visibility.y.
-    // Walk the set bits in scene order, followed by the separate wide camera-light slot.
     uvec4 receiverVisibility = texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0);
-    uint  visibleLights      = receiverVisibility.y;
-    bool  visibleWideCamera  = lightCount == MAX_SCENE_LIGHTS && receiverVisibility.z != 0u;
+    bool  shaded             = HasReceiverDirect(receiverVisibility);
+    uint  visibleLights      = shaded ? 0u : receiverVisibility.y;
+    bool  visibleWideCamera  = !shaded && lightCount == MAX_SCENE_LIGHTS && receiverVisibility.z != 0u;
+    if (shaded)
+    {
+        Lo = uintBitsToFloat(uvec3(receiverVisibility.yz, receiverVisibility.w & ~kReceiverDirectBit));
+    }
     while (visibleLights != 0u || visibleWideCamera)
     {
         int lightIndex = MAX_SCENE_LIGHTS;
@@ -234,17 +202,7 @@ void main()
         {
             continue;
         }
-        vec3  H         = normalize(V + L);
-        float HdotV     = max(dot(H, V), 0.0);
-        float D         = DistributionGGX(N, H, roughness);
-        float Vis       = VisibilitySmithGGX(NdotV, NdotL, roughness);
-        vec3  F         = FresnelSchlick(HdotV, F0);
-        vec3  specular  = D * Vis * F * specEnergyComp;
-
-        vec3 kD         = (vec3(1.0) - FresnelSchlick(HdotV, vec3(0.04))) * (1.0 - metallic);
-        vec3 diffuse    = albedo / PI;
-
-        Lo             += (kD * diffuse + specular) * radiance * NdotL * visibility;
+        Lo += DeferredLightResponse(material, L, NdotL) * radiance * NdotL * visibility;
 #ifdef LIGHTING_CAPTURE
         directIrradiance += radiance * NdotL * visibility / PI;
 #endif
@@ -257,9 +215,9 @@ void main()
     vec4  emissiveOccl = SURFACE_SAMPLE(emissiveOcclusionMap);
     vec3  emissive     = emissiveOccl.rgb;
     float ao           = clamp(emissiveOccl.a, 0.0, 1.0);
-    vec2 brdf = texture(lutBRDFMap, vec2(NdotV, roughness)).rg;
-    vec3 R    = reflect(-V, N);
-    vec3 kD   = vec3((1.0 - 0.04) * (1.0 - DiffuseSchlickWeight(NdotV)) * (1.0 - metallic));
+    vec2 brdf = texture(lutBRDFMap, vec2(material.NdotV, material.roughness)).rg;
+    vec3 R    = reflect(-material.view, N);
+    vec3 kD   = vec3((1.0 - 0.04) * (1.0 - DiffuseSchlickWeight(material.NdotV)) * (1.0 - material.metallic));
 #if defined(VOXEL_GI) && defined(HYBRID_GI)
     // Indirect diffuse off (GI tracing panel) keeps the unoccluded environment, as without GI.
     vec3 sky    = vec3(0);
@@ -286,7 +244,7 @@ void main()
     vec3 prefilteredColor = SamplePrefiltered(R, envRoughness);
     vec3 diffuseIBL       = irradiance * albedo;
 #endif
-    vec3 specularIBL = prefilteredColor * IBLSpecularResponse(F0, brdf);
+    vec3 specularIBL = prefilteredColor * IBLSpecularResponse(material.F0, brdf);
     vec3 ambient     = (kD * diffuseIBL * ao) + (specularIBL * ao);
 
     bool unlit       = mr.b >= (254.5 / 255.0);

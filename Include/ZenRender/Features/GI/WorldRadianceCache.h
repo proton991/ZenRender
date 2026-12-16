@@ -21,11 +21,18 @@ struct WorldCacheFrameData
     Vec4       localLights[MaxSceneLights + 1]{};
 };
 static_assert(sizeof(WorldCacheFrameData) == 32 + 16 * (MaxSceneLights + 1));
-// Scalar state in the matching WorldCellState storage buffer.
-constexpr uint32_t WorldCacheCellBytes = 5u * sizeof(uint32_t);
+// std430 strides for WorldCellState and the two directional record arrays in the world cache shaders.
+constexpr uint32_t WorldCacheCellBytes         = 7u * sizeof(uint32_t);
+constexpr uint32_t WorldCacheAccumulationBytes = 4u * sizeof(uint32_t);
+constexpr uint32_t WorldCacheResolvedBytes     = 2u * sizeof(uint32_t);
 // Cache statistics and the per-light probe guides with the light snapshot that keeps them (world_cache_lighting.glsl).
 constexpr uint32_t WorldCacheLightingBytes =
     (2u + 2u * ((MaxSceneLights + 4u) / 4u) + 4u * (MaxSceneLights + 1u)) * sizeof(Vec4);
+
+constexpr uint32_t WorldCacheBytesPerCell(uint32_t records)
+{
+    return 8u + WorldCacheCellBytes + (WorldCacheAccumulationBytes + WorldCacheResolvedBytes) * records;
+}
 
 class WorldRadianceCache
 {
@@ -59,11 +66,12 @@ public:
     RDGTexture RecordDebug(RenderGraph& graph, const HybridReceivers& receiver, glm::uvec2 extent) const;
 
 private:
-    bool          Allocate(SceneResources& scene, bool reset, uint32_t records, uint64_t pathBytes, uint32_t unusedFrames);
+    bool Allocate(SceneResources& scene, bool reset, uint32_t records, uint64_t pathBytes, const VoxelGISettings& settings);
     RenderDevice* m_device;
     RHIBuffer*    m_buffers[5]{};
     glm::uvec2    m_tiles{0};
     uint32_t      m_capacity{0};
+    uint32_t      m_budgetMiB{0};
     uint32_t      m_records{12}; // Six indirect and six direct records, plus optional sky, seed or normal records.
     uint32_t      m_frame{0};
     uint32_t      m_lightingPolicy{UINT32_MAX};

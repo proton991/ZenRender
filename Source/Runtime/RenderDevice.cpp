@@ -610,6 +610,7 @@ RHITextureView* RenderDevice::CreateTextureView(RHITexture* texture, const Textu
     info.baseMipLevel   = format.baseMipLevel;
     info.baseArrayLayer = format.baseArrayLayer;
     info.arrayView      = format.arrayView;
+    info.components     = format.components;
 
     info.tag            = name;
 

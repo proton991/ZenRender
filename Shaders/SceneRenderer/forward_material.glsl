@@ -477,12 +477,12 @@ void main()
         if (diffuse)
         {
             // A split fringe reuses shadows only from its own core. Verified coplanar resting decals
-            // (excluded from the TLAS) reuse the underlying receiver's exact binary shadow bits;
+            // (excluded from the TLAS) can reuse the underlying receiver's exact binary visibility;
             // non-resting floating translucent layers keep their own shadow rays.
             bool sameNode      = texelFetch(hybridSurface, ivec2(gl_FragCoord.xy), 0).g / 2u == uNodeIndex + 1u;
             receiverVisibility = (reconstructed || !hardwareDiffuse || (uRestingDecal && supported))
                                   && (textureSampling.z <= 0.0 || sameNode)
-                                   ? texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0).rg
+                                   ? ReceiverShadowMask(texelFetch(receiverLightVisibility, ivec2(gl_FragCoord.xy), 0))
                                    : uvec2(0);
             vec3 escaped       = indirect ? HybridSky(ivec2(gl_FragCoord.xy)) : irradiance;
             irradiance         = indirect ? irradiance + escaped : irradiance;

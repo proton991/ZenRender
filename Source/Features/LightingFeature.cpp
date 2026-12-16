@@ -10,6 +10,7 @@
 #include "ZenRender/Features/Shared/LightingCapture.h"
 #include "ZenRender/Features/Shared/ReceiverVisibility.h"
 #include "ZenRender/Scene/SceneData.h"
+#include <algorithm>
 
 namespace zen::rc
 {
@@ -307,10 +308,22 @@ RDGTexture LightingFeature::BuildLightVisibility(RenderGraph&                   
                                                  const LightingSources&          sources,
                                                  const GBufferTextures&          surfaces)
 {
-    VoxelGIRenderer&        voxelGI   = *sources.gi;
-    const SceneUniformData& sceneData = *reinterpret_cast<const SceneUniformData*>(scene.GetSceneUniformData());
-    const bool              wide      = sceneData.lightInfo.x >= static_cast<float>(MaxSceneLights);
-    RDGTextureDesc          desc;
+    VoxelGIRenderer&          voxelGI       = *sources.gi;
+    const SceneUniformData&   sceneData     = *reinterpret_cast<const SceneUniformData*>(scene.GetSceneUniformData());
+    const bool                counts        = state.m_captureOutput == nullptr && voxelGI.CountsRays();
+    const bool                opaqueCasters = !voxelGI.GetSceneRayQuery().HasNonOpaqueShadowCasters();
+    const RayTransmissionMode mode          = opaqueCasters ? RayTransmissionMode::Binary : scene.GetRayTransmissionMode();
+    // The direct-light path combines shadowing and the material response. Diagnostic
+    // captures also need raw irradiance, so they keep the separate visibility pass.
+    const HeapVector<sg::MaterialData>& materials = scene.GetMaterialsData();
+    const bool                          capture   = counts || state.m_captureOutput != nullptr;
+    const bool     shadeDirect                    = !capture && mode != RayTransmissionMode::Binary
+                                                 && std::any_of(materials.begin(), materials.end(), [](const sg::MaterialData& material) {
+                                 return material.sheenColorTransmission.w > 0.0f;
+                                                    });
+    const bool     sampleLights                   = !capture && sources.sampleLocalLights && sceneData.lightInfo.x > 2.0f;
+    const bool     wide = sampleLights || sceneData.lightInfo.x >= static_cast<float>(MaxSceneLights) || shadeDirect;
+    RDGTextureDesc desc;
     desc.name             = "deferred_light_visibility";
     desc.texFormat.format = wide ? DataFormat::eR32G32B32A32UInt : DataFormat::eR32G32UInt;
     desc.texFormat.width  = view.GetWidth();
@@ -318,7 +331,6 @@ RDGTexture LightingFeature::BuildLightVisibility(RenderGraph&                   
     desc.texFormat.depth  = 1;
     desc.usageFlags.SetFlags(RHITextureUsageFlagBits::eStorage, RHITextureUsageFlagBits::eSampled);
     const RDGTexture visibility = graph.GetResourceManager()->CreateTexture(desc);
-    const bool       counts     = state.m_captureOutput == nullptr && voxelGI.CountsRays();
     const uint32_t   lightSlots = static_cast<uint32_t>(sceneData.lightInfo.x) + 1u;
     const glm::uvec2 tiles((view.GetWidth() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE,
                            (view.GetHeight() + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE);
@@ -343,7 +355,7 @@ RDGTexture LightingFeature::BuildLightVisibility(RenderGraph&                   
             coarse.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
             BindVisibilityReceivers(coarse, scene, state.m_pDepthSampler, surfaces);
             coarse.BindStorageBuffer("ReceiverBlockers", blockers, RDGContentGuarantee::eFullWrite);
-            voxelGI.BindHardwareRayInputs(coarse, false, false);
+            voxelGI.BindHardwareRayInputs(coarse, false, true);
             const glm::uvec3 coarseGroups((tiles.x + 7u) / 8u, (tiles.y + 7u) / 8u, lightSlots);
             graph.AddComputePass(std::move(coarse)).RecordPassCommands([coarseGroups](RDGPassCmdEncoder& encoder) {
                 encoder.Dispatch(coarseGroups.x, coarseGroups.y, coarseGroups.z);
@@ -388,24 +400,32 @@ RDGTexture LightingFeature::BuildLightVisibility(RenderGraph&                   
     }
     else
     {
-        const bool         opaqueCasters = !voxelGI.GetSceneRayQuery().HasNonOpaqueShadowCasters();
-        const char* const  modeSuffix = opaqueCasters ? "Opaque" : RayTransmissionShaderSuffix(scene.GetRayTransmissionMode());
+        const char* const  modeSuffix = opaqueCasters ? "Opaque" : RayTransmissionShaderSuffix(mode);
         RDGComputePassDesc pass;
+        const char*        variant = sampleLights ? "Sampled" : wide ? "Wide" : "";
         pass.SetShaderProgramName(
-            NameID(fmt::format("ReceiverVisibilityCompute{}{}{}SP", reuse ? "Refine" : "", wide ? "Wide" : "", modeSuffix)));
+            NameID(fmt::format("ReceiverVisibilityCompute{}{}{}SP", reuse ? "Refine" : "", variant, modeSuffix)));
         pass.SetPassTag("ReceiverVisibility");
         pass.SetQueuePreference(RDGQueuePreference::ePreferAsyncCompute);
         BindVisibilityReceivers(pass, scene, state.m_pDepthSampler, surfaces);
         pass.BindSampledTexture("receiverNormal", state.m_pDepthSampler, surfaces.normal);
         pass.BindSampledTexture("receiverAlbedo", state.m_pDepthSampler, surfaces.albedo);
+        if (wide)
+        {
+            pass.BindSampledTexture("receiverRoughness", state.m_pDepthSampler, surfaces.roughness);
+        }
         pass.BindStorageImage("receiverVisibility", visibility, RDGContentGuarantee::eFullWrite);
         if (reuse)
         {
             pass.BindStorageBuffer("ReceiverBlockers", blockers);
         }
         voxelGI.BindHardwareRayInputs(pass, false, true);
-        graph.AddComputePass(std::move(pass)).RecordPassCommands([tiles](RDGPassCmdEncoder& encoder) {
-            encoder.Dispatch(tiles.x, tiles.y, 1u);
+        static_assert(ZEN_RECEIVER_VISIBILITY_STRIDE % ZEN_RECEIVER_WIDE_GROUP_SIZE == 0);
+        const uint32_t   groupSize = wide ? ZEN_RECEIVER_WIDE_GROUP_SIZE : ZEN_RECEIVER_VISIBILITY_STRIDE;
+        const glm::uvec2 groups((view.GetWidth() + groupSize - 1u) / groupSize,
+                                (view.GetHeight() + groupSize - 1u) / groupSize);
+        graph.AddComputePass(std::move(pass)).RecordPassCommands([groups](RDGPassCmdEncoder& encoder) {
+            encoder.Dispatch(groups.x, groups.y, 1u);
         });
     }
     return visibility;

@@ -369,6 +369,8 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                                  ComputeFileSP(pRenderDevice, NameID(fmt::format("ScreenProbe{}SP", probeStages[stage])),
                                                fmt::format("VoxelGI/screen_probe_{}.comp.spv", probeFiles[stage]).c_str()));
     }
+    manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherFastSP",
+                                                 "VoxelGI/screen_probe_gather_diffuse.comp.spv", {{0u, true}}));
     manager.StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeAdaptiveSP", "VoxelGI/screen_probe_place.comp.spv", {{0u, true}}));
     manager.StoreProgram(ZEN_NEW()
@@ -377,11 +379,8 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                              ComputeFileSP(pRenderDevice, "WorldCacheLightingSP", "VoxelGI/world_cache_lighting.comp.spv"));
     manager.StoreProgram(ZEN_NEW()
                              ComputeFileSP(pRenderDevice, "GlossyTemporalSP", "VoxelGI/glossy_reflection_temporal.comp.spv"));
-    manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyClampSP", "VoxelGI/glossy_reflection_clamp.comp.spv"));
-    manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterHorizontalSP",
-                                                 "VoxelGI/glossy_reflection_filter_horizontal.comp.spv"));
-    manager.StoreProgram(
-        ZEN_NEW() ComputeFileSP(pRenderDevice, "GlossyFilterVerticalSP", "VoxelGI/glossy_reflection_filter_vertical.comp.spv"));
+    manager.StoreProgram(ZEN_NEW()
+                             ComputeFileSP(pRenderDevice, "GlossySpatialSP", "VoxelGI/glossy_reflection_spatial.comp.spv"));
     manager.StoreProgram(
         ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeSpecularHitsSP", "VoxelGI/screen_probe_specular_hits.comp.spv"));
     manager.StoreProgram(
@@ -484,6 +483,8 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
                                                      "VoxelGI/screen_probe_gather_history_sources_tiles.comp.spv"));
         manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherDiffuseSourcesSP",
                                                      "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv"));
+        manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeGatherFastSourcesSP",
+                                                     "VoxelGI/screen_probe_gather_diffuse_sources.comp.spv", {{0u, true}}));
         manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ScreenProbeHistorySourcesSP",
                                                      "VoxelGI/screen_probe_history_sources.comp.spv"));
         manager.StoreProgram(
@@ -656,14 +657,19 @@ void RegisterBuiltInPrograms(RenderDevice* pRenderDevice)
         manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, "ReceiverVisibilityCoarseComputeSP",
                                                      "ShadowMapping/receiver_visibility_coarse.comp.spv"));
         const HashMap<uint32_t, RHIShaderSpecializationValue> opaqueShadowBlockers{{8u, false}, {9u, false}, {10u, true}};
+        struct ReceiverVariant
+        {
+            const char* name;
+            const char* file;
+        };
+        constexpr ReceiverVariant receivers[] = {{"", ""}, {"Wide", "_wide"}, {"Sampled", "_sampled"}};
         for (bool refine : {false, true})
         {
-            for (bool wide : {false, true})
+            for (const ReceiverVariant& variant : receivers)
             {
                 const std::string file =
-                    fmt::format("ShadowMapping/receiver_visibility{}{}.comp.spv", refine ? "_refine" : "", wide ? "_wide" : "");
-                const std::string base =
-                    fmt::format("ReceiverVisibilityCompute{}{}", refine ? "Refine" : "", wide ? "Wide" : "");
+                    fmt::format("ShadowMapping/receiver_visibility{}{}.comp.spv", refine ? "_refine" : "", variant.file);
+                const std::string base = fmt::format("ReceiverVisibilityCompute{}{}", refine ? "Refine" : "", variant.name);
                 manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "SP"), file));
                 manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "ThinSP"), file, thinBlockers));
                 manager.StoreProgram(ZEN_NEW() ComputeFileSP(pRenderDevice, NameID(base + "BinarySP"), file, binaryBlockers));

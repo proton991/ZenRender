@@ -1,8 +1,14 @@
 #define GLOSSY_HISTORY_WRITE
 #define GLOSSY_RAW_READ
-#define GLOSSY_TILE_MASK_WRITE
+#define GLOSSY_SPATIAL_INPUTS
 #include "glossy_reflection.glsl"
-layout(local_size_x = 8, local_size_y = 8) in;
+#include "gi_common.glsl"
+#include "ZenRender/Features/Shared/EnvironmentSampling.h"
+layout(set = 1, binding = 7) uniform samplerCube coneEnvironmentMap;
+#include "hybrid_environment_specular.glsl"
+#define SCREEN_PROBE_SOURCE_SPECULAR
+#include "screen_probe_source_lights.glsl"
+layout(local_size_x = 10, local_size_y = 10) in;
 shared uint sTileGlossy;
 
 GIDenoiseGuide GlossyHistoryGuide(GlossyHistory history, bool includeRoughSamples, out float aniso)
@@ -181,6 +187,112 @@ bool GlossyReflectionCorrespondence(ivec2 p, inout GIDenoiseGuide point, vec3 vi
     return valid;
 }
 
+// Each 8x8 output tile evaluates a one-cell halo from immutable inputs. Only
+// interior invocations publish history. All lanes reach the shared-memory barrier.
+shared uvec4 sPosition[gl_WorkGroupSize.x * gl_WorkGroupSize.y];
+shared uvec4 sNormal[gl_WorkGroupSize.x * gl_WorkGroupSize.y];
+shared vec4  sFast[gl_WorkGroupSize.x * gl_WorkGroupSize.y];
+
+void GlossyClampHistory(inout GlossyHistory center)
+{
+    float          aniso;
+    GIDenoiseGuide guide = GlossyUnpackGuide(center.position, center.normal, aniso);
+    if (!GlossyReceiver(guide, aniso) || (aniso <= 0.0 && guide.roughness < glossy.control.w))
+    {
+        return;
+    }
+    bool stationary = (glossy.extent.z & 3u) == 1u && GlossyViewDirectionsUnchanged();
+    vec4 moments    = center.moments;
+    if (stationary && moments.z >= kGlossyHistoryFrames)
+    {
+        return;
+    }
+    float planeLimit    = DenoisePlaneLimit(guide.position);
+    vec3  centerLobe    = reflect(-DenoiseView(guide.position), guide.normal);
+    vec4  lo            = center.fast;
+    vec4  hi            = lo;
+    vec4  neighborHi    = vec4(0);
+    uint  neighborCount = 0u;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            ivec2 q = ivec2(gl_LocalInvocationID.xy) + ivec2(x, y);
+            if (x != 0 || y != 0)
+            {
+                uint           j = uint(q.y) * gl_WorkGroupSize.x + uint(q.x);
+                float          adjAniso;
+                GIDenoiseGuide adjacent = GlossyUnpackGuide(sPosition[j], sNormal[j], adjAniso);
+                if (GlossyReceiver(adjacent, adjAniso)
+                    && GlossyRoughSurfaceWeight(guide, aniso, adjacent, adjAniso, centerLobe, planeLimit, 0.35) > .25)
+                {
+                    vec4 sampleFast = sFast[j];
+                    lo              = min(lo, sampleFast);
+                    hi              = max(hi, sampleFast);
+                    neighborHi      = neighborCount == 0u ? sampleFast : max(neighborHi, sampleFast);
+                    ++neighborCount;
+                }
+            }
+        }
+    }
+    vec4  slow = center.slow;
+    float age  = moments.z;
+    if (!stationary)
+    {
+        // Limit lag against the completed fast field. A young pixel's moments understate its variance.
+        vec3  fast       = center.fast.rgb;
+        float deviation  = max(max(.005, 3.0 * sqrt(max(0.0, moments.x - moments.w * moments.w))), .2 * GlossyLuma(fast));
+        vec4  tolerance  = vec4(max(vec3(deviation), .2 * fast), .25);
+        vec4  delta      = clamp(slow, lo - tolerance, hi + tolerance) - slow;
+        float confidence = max(GlossyLuma(abs(delta.rgb)) / (deviation + GlossyLuma(abs(delta.rgb))), abs(delta.a));
+        slow             = slow + confidence * delta;
+        age              = mix(moments.z, min(moments.z, 4.0), confidence);
+    }
+    // Retain isolated-sample rejection during parallax and for young histories.
+    if (neighborCount >= 3u)
+    {
+        float effRough = GlossyEffectiveRoughness(guide.roughness, aniso);
+        float ceiling  = mix(4.0, 1.5, smoothstep(glossy.control.w, glossy.control.z, effRough));
+        float maxLuma  = max(GlossyLuma(neighborHi.rgb) * ceiling + .05, .05);
+        float slowLuma = GlossyLuma(slow.rgb);
+        if (slowLuma > maxLuma)
+        {
+            // Suppress lone single-texel fireflies whose neighbors are all dark; real multi-texel highlights
+            // see bright neighboring fast history.
+            slow.rgb *= maxLuma / slowLuma;
+            if (!stationary)
+            {
+                age = min(age, 4.0);
+            }
+        }
+    }
+    center.slow      = slow;
+    center.moments.z = age;
+}
+
+// Subtract each rough coarse texel's own prefiltered sky expectation before spatial filtering.
+// That leaves scene hit radiance plus a zero-mean directional sky residual so the spatial filter
+// never smears the sky dome across curved spheres or high-frequency normal maps.
+vec4 GlossyResidualSample(ivec2 q, vec4 slow, GIDenoiseGuide guide, float anisotropy)
+{
+    vec4 value = slow;
+    if (anisotropy <= 0.0 && guide.roughness >= glossy.control.w && gi.lighting.y != 0.0)
+    {
+        vec3  view         = DenoiseView(guide.position);
+        vec3  reflDir      = reflect(-view, guide.normal);
+        float clampedRough = clamp(guide.roughness, 0.04, 1.0);
+        vec3  expectedSky  = MaterialEnvironment(reflDir, clampedRough) * (sceneUbo.environment.x * sceneUbo.environment.z);
+        if ((glossy.extent.z & 4u) != 0u)
+        {
+            float metallic = GlossyMetallic(texelFetch(receiverRoughness, GlossyPixel(q), 0));
+            expectedSky =
+                max(expectedSky - UnoccludedProbeSourceSpecular(guide.normal, view, metallic, clampedRough), vec3(0.0));
+        }
+        value.rgb -= value.a * expectedSky;
+    }
+    return value;
+}
+
 void main()
 {
     if (gl_LocalInvocationIndex == 0u)
@@ -188,11 +300,16 @@ void main()
         sTileGlossy = 0u;
     }
     barrier();
-    ivec2 p             = ivec2(gl_GlobalInvocationID.xy);
-    bool  cellHasGlossy = false;
-    if (GlossyInView(p))
+    ivec2         q             = ivec2(gl_LocalInvocationID.xy) - 1;
+    ivec2         p             = ivec2(gl_WorkGroupID.xy) * 8 + q;
+    bool          inside        = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(8)));
+    bool          clampHistory  = (glossy.extent.z & ZEN_GLOSSY_CLAMP_HISTORY) != 0u;
+    bool          valid         = GlossyInView(p);
+    bool          cellHasGlossy = false;
+    GlossyHistory result        = GlossyEmpty();
+    if (valid && (inside || clampHistory))
     {
-        if (hybrid.rejection.y > 0.0)
+        if (inside && hybrid.rejection.y > 0.0)
         {
             vec2  gatherUv   = (vec2(p * ZEN_GLOSSY_RECEIVER_SPACING) + 1.0) / vec2(hybrid.resolution.xy);
             uvec4 ids        = textureGather(receiverSurface, gatherUv, 1);
@@ -209,9 +326,10 @@ void main()
         GIDenoiseGuide guide  = GlossyGuide(pixel);
         float          aniso  = DecodeGBufferAnisotropyStrength(texelFetch(receiverRoughness, pixel, 0));
         bool           mirror = aniso <= 0.0 && guide.roughness < glossy.control.w;
-        GlossyHistory  result = GlossyEmpty();
-        bool roughSample = GlossyProbeSample(p, guide, aniso);
-        if (GlossyReceiver(guide, aniso) || roughSample)
+        // The halo supplies only regular glossy neighbors for clamping. Sparse
+        // probe observations cannot contribute to that neighborhood.
+        bool roughSample = inside && GlossyProbeSample(p, guide, aniso);
+        if ((GlossyReceiver(guide, aniso) && (inside || !mirror)) || roughSample)
         {
             vec4  current  = glossyRaw[index * 2u];
             float rawDist  = glossyRaw[index * 2u + 1u].x;
@@ -327,7 +445,7 @@ void main()
                                   age, mix(moments.w, filteredLuminance, 1.0 / radianceWindow));
         }
         // A sparse ray has no radiance between lattice samples. The surface guide still
-        // belongs to this texel, so a separable filter can carry neighboring observations across it.
+        // belongs to this texel, so the spatial filter can carry neighboring observations across it.
         if (result.moments.z > 0.0 || ((glossy.extent.z & 8u) != 0u && guide.roughness >= glossy.control.z))
         {
             result.position = uvec4(floatBitsToUint(guide.position), guide.identity);
@@ -335,13 +453,42 @@ void main()
                 uvec4(floatBitsToUint(EncodeGBufferNormal(guide.normal)), packUnorm2x16(vec2(guide.roughness, aniso)),
                       packUnorm2x16(EncodeGBufferNormal(guide.geometric)));
         }
-        glossyCurrent[index] = result;
     }
-    if (subgroupBallot(cellHasGlossy) != uvec4(0u) && subgroupElect())
+    if (clampHistory)
     {
-        atomicOr(sTileGlossy, 1u);
+        sPosition[gl_LocalInvocationIndex] = result.position;
+        sNormal[gl_LocalInvocationIndex]   = result.normal;
+        sFast[gl_LocalInvocationIndex]     = result.fast;
+    }
+    if (cellHasGlossy)
+    {
+        // One bit for each 2x2 block of cells in this 8x8 tile, in row-major order.
+        atomicOr(sTileGlossy, 1u << uint((q.y / 2) * 4 + q.x / 2));
     }
     barrier();
+    if (inside && valid)
+    {
+        if (clampHistory)
+        {
+            GlossyClampHistory(result);
+        }
+        uint index           = GlossyIndex(p);
+        glossyCurrent[index] = result;
+        vec4 residual        = vec4(0.0);
+        vec3 direct          = vec3(0.0);
+        if (result.moments.z > 0.0 && result.position.w != 0u)
+        {
+            float          aniso;
+            GIDenoiseGuide guide = GlossyUnpackGuide(result.position, result.normal, aniso);
+            residual             = GlossyResidualSample(p, result.slow, guide, aniso);
+            if (GlossyHasReflectedLights() && GlossyReceiver(guide, aniso)
+                && (aniso > 0.0 || guide.roughness >= glossy.control.w))
+            {
+                direct = glossyRaw[2u * index + 1u].yzw;
+            }
+        }
+        glossyResidual[index] = uvec4(PackGlossyHalf4(residual), PackGlossyHalf4(vec4(direct, result.moments.z)));
+    }
     if (gl_LocalInvocationIndex == 0u)
     {
         uvec2 tileGrid = (glossy.extent.xy + 7u) >> 3u;

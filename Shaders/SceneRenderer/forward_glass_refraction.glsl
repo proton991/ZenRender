@@ -68,7 +68,7 @@ bool ForwardGlassTryOpaqueBuffer(HardwareRayHit hit,
                 {
                     screenMatched = true;
                     screenPixel   = pixel;
-                    screenVis     = texelFetch(receiverLightVisibility, pixel, 0).rg;
+                    screenVis     = ReceiverShadowMask(texelFetch(receiverLightVisibility, pixel, 0));
                     if (allowOpaqueBuffer && dot(camV, -rayDir) > 0.99)
                     {
                         float maxLod = float(textureQueryLevels(opaqueColorMap) - 1);

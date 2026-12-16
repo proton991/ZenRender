@@ -212,6 +212,7 @@ GIGather WorldRadianceCacheFeature::Record(RenderGraph&           graph,
                  || settings.referenceSamples != hybrid.m_previousSettings.referenceSamples
                  || settings.referenceTileStride != hybrid.m_previousSettings.referenceTileStride
                  || (probes && settings.anchoredProbeHistoryFrames != hybrid.m_previousSettings.anchoredProbeHistoryFrames)
+                 || (probes && settings.fastProbeGather != hybrid.m_previousSettings.fastProbeGather)
                  || settings.samplingPhase != hybrid.m_previousSettings.samplingPhase
                  || settings.samples != hybrid.m_previousSettings.samples
                  || settings.rayProvider != hybrid.m_previousSettings.rayProvider

@@ -102,6 +102,7 @@ struct LightingSources
     RDGTexture                probeAge;
     glm::uvec4                reflection{};
     bool                      shadowReuse{false};
+    bool                      sampleLocalLights{false};
     const WorldRadianceCache* cache{nullptr};
     VoxelGIRenderer*          gi{nullptr};
     SceneShadowRenderer*      shadows{nullptr};

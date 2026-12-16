@@ -21,8 +21,11 @@ void ApplyOptimalDefaults(VoxelGIRuntimeSettings& settings)
 {
     VoxelGIRuntimeSettings optimal;
     CopyVoxelGIContent(settings, optimal);
+    optimal.cone.worldCacheBudgetMiB        = settings.cone.worldCacheBudgetMiB;
     optimal.cone.samplingPhase              = settings.cone.samplingPhase;
     optimal.cone.anchoredProbeHistoryFrames = settings.cone.anchoredProbeHistoryFrames;
+    optimal.cone.fastProbeGather            = settings.cone.fastProbeGather;
+    optimal.cone.sampleLocalLights          = settings.cone.sampleLocalLights;
     optimal.optimal                         = true;
     optimal.resolution                      = 128;
     SetGITracing(optimal.cone, GITracing::Automatic);

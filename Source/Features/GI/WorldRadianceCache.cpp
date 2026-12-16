@@ -27,7 +27,7 @@ WorldRadianceCache::~WorldRadianceCache()
 
 uint64_t WorldRadianceCache::GetRequiredBytes() const
 {
-    return m_capacity != 0 ? uint64_t(m_capacity) * (8u + WorldCacheCellBytes + 32u * m_records) + WorldCacheLightingBytes : 0;
+    return m_capacity != 0 ? uint64_t(m_capacity) * WorldCacheBytesPerCell(m_records) + WorldCacheLightingBytes : 0;
 }
 
 void WorldRadianceCache::Destroy()
@@ -44,11 +44,11 @@ void WorldRadianceCache::Destroy()
     m_lightingPolicy = UINT32_MAX;
 }
 
-bool WorldRadianceCache::Allocate(SceneResources& scene,
-                                  bool            reset,
-                                  uint32_t        records,
-                                  uint64_t        pathBytes,
-                                  uint32_t        unusedFrames)
+bool WorldRadianceCache::Allocate(SceneResources&        scene,
+                                  bool                   reset,
+                                  uint32_t               records,
+                                  uint64_t               pathBytes,
+                                  const VoxelGISettings& settings)
 {
     // A changed record count changes every cell's layout: start an empty cache.
     if (records != m_records)
@@ -56,11 +56,14 @@ bool WorldRadianceCache::Allocate(SceneResources& scene,
         Destroy();
         m_records = records;
     }
-    const bool budgetChanged =
-        pathBytes != uint64_t(m_frameData.schedule.z) * kWorldPathBytes || unusedFrames != m_cache.limits.z;
+    const uint32_t unusedFrames  = settings.worldCacheUnusedFrames;
+    const bool     budgetChanged = m_budgetMiB != settings.worldCacheBudgetMiB
+                                || pathBytes != uint64_t(m_frameData.schedule.z) * kWorldPathBytes
+                                || unusedFrames != m_cache.limits.z;
     if (reset || budgetChanged || m_capacity == 0 || m_frame % 32u == 0u)
     {
-        const uint32_t          strides[]    = {8, 16u * m_records, 16u * m_records, WorldCacheCellBytes};
+        const uint32_t          strides[]    = {8, WorldCacheAccumulationBytes * m_records, WorldCacheResolvedBytes * m_records,
+                                                WorldCacheCellBytes};
         const RHIGPUMemoryStats memory       = m_device->GetGPUMemoryStats();
         const uint64_t          segmentBytes = (pathBytes / kWorldPathBytes) * ZEN_WORLD_SEGMENT_BOUNCES * kWorldSegmentBytes;
         // The anchor-free identity has six geometric faces per spatial patch.
@@ -78,6 +81,15 @@ bool WorldRadianceCache::Allocate(SceneResources& scene,
         const uint64_t liveLimit    = 6u * (pathBytes / kWorldPathBytes) * unusedFrames;
         const uint32_t pathCapacity = std::bit_ceil(uint32_t(std::min(liveLimit, uint64_t(dispatchCapacity))));
         desired                     = std::min({desired, dispatchCapacity, pathCapacity});
+        // Apply the project cap after retention so a lower budget also shrinks a live table.
+        m_budgetMiB = settings.worldCacheBudgetMiB;
+        if (m_budgetMiB != 0)
+        {
+            static_assert(WorldCacheLightingBytes < (1u << 20));
+            const uint64_t tableBytes = (uint64_t(m_budgetMiB) << 20) - WorldCacheLightingBytes;
+            const uint64_t cells      = tableBytes / WorldCacheBytesPerCell(m_records);
+            desired                   = std::bit_floor(uint32_t(std::min(uint64_t(desired), cells)));
+        }
         if (desired != m_capacity)
         {
             Destroy();
@@ -160,7 +172,7 @@ bool WorldRadianceCache::Prepare(VoxelGIRenderer&       voxelGI,
     const bool       ready        = (voxelGI.UsesRayTracingPipeline() || voxelGI.UsesFieldTraversal()) && pathBytes > 0
                                  && pathBytes <= m_device->GetGPUInfo().maxStorageBufferRange
                                  && segmentBytes <= m_device->GetGPUInfo().maxStorageBufferRange
-                                 && Allocate(scene, reset, records, pathBytes, cacheSettings.worldCacheUnusedFrames);
+                                 && Allocate(scene, reset, records, pathBytes, cacheSettings);
     if (ready)
     {
         m_tiles       = tiles;

@@ -1,11 +1,14 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "../Common/opacity_micromap.glsl"
 #include "../VoxelGI/gi_common.glsl"
 #include "../VoxelGI/scene_ray_inputs.glsl"
 #include "../Common/gbuffer.glsl"
 #include "../VoxelGI/hardware_visibility.glsl"
+#include "light_occluders.glsl"
 #include "ZenRender/Features/Shared/RayMasks.h"
 #include "ZenRender/Features/Shared/ReceiverVisibility.h"
 
@@ -53,7 +56,10 @@ void main()
             {
                 vec3  origin = HardwareLightRayOrigin(receiver, geometric, light, direction, distance);
                 float end;
-                if (HardwareRayInterval(origin, direction, distance, end))
+                // A cached hard blocker already covers this sample. Let refinement
+                // test its own exact segments against the same light-space cache.
+                if (HardwareRayInterval(origin, direction, distance, end)
+                    && !CachedLightOccluded(int(slot), receiver, geometric, light))
                 {
                     rayQueryEXT query;
                     rayQueryInitializeEXT(query, sceneAccelerationStructure, gl_RayFlagsCullNoOpaqueEXT,
@@ -74,6 +80,14 @@ void main()
                 }
             }
         }
+    }
+    // Each subgroup samples one light. Share a complete triangle reference with
+    // empty tiles. The refinement pass still proves coverage for every segment.
+    uint  source   = subgroupMin(blocker.x != 0xffffffffu ? gl_SubgroupInvocationID : 0xffffffffu);
+    uvec2 neighbor = subgroupOr(gl_SubgroupInvocationID == source ? blocker : uvec2(0u));
+    if (blocker.x == 0xffffffffu && source != 0xffffffffu)
+    {
+        blocker = neighbor;
     }
     tileBlockers[address] = blocker;
 }

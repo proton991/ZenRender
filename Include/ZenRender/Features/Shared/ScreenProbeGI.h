@@ -1,11 +1,13 @@
 #ifndef ZEN_SCREEN_PROBE_CONSTANTS
 #define ZEN_SCREEN_PROBE_CONSTANTS
-// The horizontal glossy filter maps one 8 x 8 workgroup onto a single row.
-#define ZEN_GLOSSY_HORIZONTAL_GROUP_WIDTH 64u
+// Each spatial group owns a strip of four consecutive 8x8 receiver tiles.
+#define ZEN_GLOSSY_STRIP_HEIGHT 32
 
+#define ZEN_GLOSSY_CLAMP_HISTORY        16u
 #define ZEN_GLOSSY_RECEIVER_SPACING     2
 #define ZEN_GLOSSY_HISTORY_FRAMES       12u
 #define ZEN_SCREEN_PROBE_SPACING        16u
+#define ZEN_SCREEN_PROBE_FAST_GATHER    16u
 #define ZEN_SCREEN_PROBE_RAYS           16
 #define ZEN_SCREEN_PROBE_SPECULAR_RAYS  (ZEN_SCREEN_PROBE_RAYS * 4)
 #define ZEN_SCREEN_PROBE_ADAPTIVE_TILES 1

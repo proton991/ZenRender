@@ -33,7 +33,6 @@ struct ForwardDrawBatch
     uint32_t         firstDraw{0};
     uint32_t         drawCount{0};
     sg::MeshTopology topology{sg::MeshTopology::Triangles};
-    bool             writeDepth{false};
     bool             sorted{false};
     bool             basicPBR{false};
     bool             splitCore{false};
@@ -68,6 +67,7 @@ struct ForwardDrawCache
     ForwardSceneKey               preparedKey;
     ForwardDrawKey                key;
     HeapVector<SceneMeshDraw>     opaque[3];
+    HeapVector<SceneMeshDraw>     transmission[3];
     HeapVector<ForwardDrawItem>   items;
     HeapVector<ForwardDepthKey>   depthKeys;
     HeapVector<ForwardDepthKey>   depthScratch;

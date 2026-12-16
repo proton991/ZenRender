@@ -78,14 +78,23 @@ uint32_t BlendNode(const SceneResources& scene, uint32_t slot, HeapVector<uint32
     return index;
 }
 
-void PrepareForwardDraws(ForwardDrawCache& cache, const SceneResources& scene)
+void ClearForwardItems(ForwardDrawCache& cache)
 {
     for (HeapVector<SceneMeshDraw>& topology : cache.opaque)
     {
         topology.clear();
     }
+    for (HeapVector<SceneMeshDraw>& topology : cache.transmission)
+    {
+        topology.clear();
+    }
     cache.items.clear();
     cache.hasBlend = false;
+}
+
+void PrepareForwardDraws(ForwardDrawCache& cache, const SceneResources& scene)
+{
+    ClearForwardItems(cache);
     HeapVector<uint32_t>             representatives;
     const HeapVector<uint32_t>&      sourceIndices = scene.GetIndices();
     const HeapVector<asset::Vertex>& vertices      = scene.GetVertices();
@@ -107,8 +116,13 @@ void PrepareForwardDraws(ForwardDrawCache& cache, const SceneResources& scene)
                 {
                     cache.opaque[static_cast<uint32_t>(draw.topology)].push_back(draw);
                 }
-                else if (material.surfaceProperties.y == static_cast<float>(sg::AlphaMode::Blend)
-                         && draw.topology == sg::MeshTopology::Triangles)
+                else if (material.surfaceProperties.y != static_cast<float>(sg::AlphaMode::Blend))
+                {
+                    // Opaque and masked transmission sample the opaque snapshot and write unit alpha
+                    // and depth. Resolve the nearest surface before sorting the actual blend layers.
+                    cache.transmission[static_cast<uint32_t>(draw.topology)].push_back(draw);
+                }
+                else if (draw.topology == sg::MeshTopology::Triangles)
                 {
                     // Ordinary BLEND triangles ignore node identity in forward receiver matching.
                     // Equal complete node records preserve position, normals, orientation and thickness.
@@ -157,18 +171,16 @@ void BuildForwardBatches(ForwardDrawCache& cache, const SceneResources& scene)
     }
     for (const ForwardSortedDraw& entry : cache.translucent)
     {
-        SceneMeshDraw draw = entry.draw;
-        const bool    writeDepth =
-            scene.GetMaterialsData()[draw.materialIndex].surfaceProperties.y != static_cast<float>(sg::AlphaMode::Blend);
-        const bool basicPBR  = basicMaterials[draw.materialIndex] != 0;
-        const bool splitCore = draw.topology == sg::MeshTopology::Triangles
-                            && scene.GetMaterialsData()[draw.materialIndex].textureSampling.z > 0.0f;
+        SceneMeshDraw draw      = entry.draw;
+        const bool    basicPBR  = basicMaterials[draw.materialIndex] != 0;
+        const bool    splitCore = draw.topology == sg::MeshTopology::Triangles
+                               && scene.GetMaterialsData()[draw.materialIndex].textureSampling.z > 0.0f;
         if (cache.batches.empty() || cache.batches.back().topology != draw.topology
-            || cache.batches.back().writeDepth != writeDepth || cache.batches.back().sorted != entry.sorted
-            || cache.batches.back().basicPBR != basicPBR || cache.batches.back().splitCore != splitCore)
+            || cache.batches.back().sorted != entry.sorted || cache.batches.back().basicPBR != basicPBR
+            || cache.batches.back().splitCore != splitCore)
         {
             cache.batches.push_back(
-                {static_cast<uint32_t>(cache.draws.size()), 0, draw.topology, writeDepth, entry.sorted, basicPBR, splitCore});
+                {static_cast<uint32_t>(cache.draws.size()), 0, draw.topology, entry.sorted, basicPBR, splitCore});
         }
         ForwardDrawBatch& batch = cache.batches.back();
         if (entry.sorted)
@@ -302,18 +314,13 @@ void ForwardDrawCache::Clear()
 {
     key         = {};
     preparedKey = {};
-    for (HeapVector<SceneMeshDraw>& topology : opaque)
-    {
-        topology.clear();
-    }
-    items.clear();
+    ClearForwardItems(*this);
     depthKeys.clear();
     depthScratch.clear();
     translucent.clear();
     indices.clear();
     draws.clear();
     batches.clear();
-    hasBlend       = false;
     indicesChanged = false;
 }
 } // namespace zen::rc

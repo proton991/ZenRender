@@ -127,18 +127,19 @@ bool HybridGIRenderer::HasSkyLight(const VoxelGISettings& settings, const SceneU
 LightingSources HybridGIRenderer::GetLightingSources(VoxelGIRenderer* gi, SceneShadowRenderer* shadows) const
 {
     LightingSources signals;
-    signals.sampler     = m_sampler;
-    signals.sky         = m_outputSky;
-    signals.specular    = m_outputSpecular;
-    signals.bounce      = m_outputBounce;
-    signals.probeAge    = GetScreenProbeCount() != 0 ? m_rawBounce : RDGTexture{};
-    signals.reflection  = glm::uvec4(m_probePath && m_recordedSettings.specularOcclusion ? 1u : 0u,
-                                     m_device->GetGPUInfo().supportBufferInt64Atomics ? 1u : 0u, 0u, 0u);
-    signals.shadowReuse = m_recordedSettings.UsesShadowReuse();
-    signals.cache       = &m_worldCache;
-    signals.gi          = gi;
-    signals.shadows     = shadows;
-    signals.debug       = this;
+    signals.sampler           = m_sampler;
+    signals.sky               = m_outputSky;
+    signals.specular          = m_outputSpecular;
+    signals.bounce            = m_outputBounce;
+    signals.probeAge          = GetScreenProbeCount() != 0 ? m_rawBounce : RDGTexture{};
+    signals.reflection        = glm::uvec4(m_probePath && m_recordedSettings.specularOcclusion ? 1u : 0u,
+                                           m_device->GetGPUInfo().supportBufferInt64Atomics ? 1u : 0u, 0u, 0u);
+    signals.shadowReuse       = m_recordedSettings.UsesShadowReuse();
+    signals.sampleLocalLights = m_probePath && m_recordedSettings.sampleLocalLights;
+    signals.cache             = &m_worldCache;
+    signals.gi                = gi;
+    signals.shadows           = shadows;
+    signals.debug             = this;
     return signals;
 }
 

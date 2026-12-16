@@ -194,7 +194,14 @@ void ScreenProbeGI::RecordDiffuseGather(RenderGraph&           graph,
     const bool          sources        = m_uniforms.residualEnvironment != 0u;
     const bool          diffuseSources = sources && m_pixelHistory[0].guide == nullptr;
     RDGComputePassDesc  gather;
-    gather.SetShaderProgramName(diffuseSources ? "ScreenProbeGatherDiffuseSourcesSP" : "ScreenProbeGatherDiffuseSP");
+    if ((m_uniforms.gatherFlags & ZEN_SCREEN_PROBE_FAST_GATHER) != 0u)
+    {
+        gather.SetShaderProgramName(diffuseSources ? "ScreenProbeGatherFastSourcesSP" : "ScreenProbeGatherFastSP");
+    }
+    else
+    {
+        gather.SetShaderProgramName(diffuseSources ? "ScreenProbeGatherDiffuseSourcesSP" : "ScreenProbeGatherDiffuseSP");
+    }
     gather.SetPassTag("ScreenProbeGather");
     Bind(gather, receiver);
     voxelGI.BindLightingInputs(gather, false);

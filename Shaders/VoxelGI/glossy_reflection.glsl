@@ -13,10 +13,10 @@ const int kRoughProbeSampleStride = 2;
 #ifndef GLOSSY_CLEAR
 layout(std140, set = 1, binding = 100) uniform uGlossyData
 {
-    // Grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), unchanged view directions.
+    // Grid extent, history (bits 0..1), residual environment (bit 2), rough samples (bit 3), clamp (bit 4), unchanged view directions.
     uvec4 extent;
     vec4  control;    // can reuse history, spatial, glossy threshold, mirror threshold
-    vec4  projection; // focal/ortho scale, perspective flag, indirect uncovered flag, uncovered threads per group
+    vec4  projection; // direct filter scale, perspective mirror focal length (0 for ortho), indirect uncovered flag, uncovered threads per group
 }
 glossy;
 #endif
@@ -48,14 +48,12 @@ float GlossyEffectiveSampleCount(vec4 moments, out float relativePrecision)
     relativePrecision = nominal > 0.0 ? count / nominal : 0.0;
     return count;
 }
-#if defined(GLOSSY_CLAMP)
-#    define GLOSSY_ACCESS
-#elif defined(GLOSSY_HISTORY_WRITE)
+#if defined(GLOSSY_HISTORY_WRITE)
 #    define GLOSSY_ACCESS writeonly
 #else
 #    define GLOSSY_ACCESS readonly
 #endif
-#if defined(GLOSSY_HISTORY_WRITE) || defined(GLOSSY_HISTORY_READ) || defined(GLOSSY_CLAMP)
+#if defined(GLOSSY_HISTORY_WRITE) || defined(GLOSSY_HISTORY_READ)
 layout(std430, set = 1, binding = 101) GLOSSY_ACCESS buffer GlossyCurrent
 {
     GlossyHistory glossyCurrent[];
@@ -95,16 +93,22 @@ layout(std430, set = 1, binding = 105) writeonly buffer GlossyOutput
     vec4 glossyOutput[];
 };
 #endif
-#if defined(GLOSSY_TILE_MASK_WRITE)
-layout(std430, set = 1, binding = 184) writeonly buffer GlossyTileMask
+#ifdef GLOSSY_SPATIAL_INPUTS
+// The temporal dispatch produces both signals and their receiver mask.
+// The spatial dispatch reads them with the same access mode as GlossyCurrent.
+layout(std430, set = 1, binding = 184) GLOSSY_ACCESS buffer GlossyTileMask
 {
     uint glossyTileMask[];
 };
-#elif defined(GLOSSY_TILE_MASK_READ)
-layout(std430, set = 1, binding = 184) readonly buffer GlossyTileMask
+layout(std430, set = 1, binding = 185) GLOSSY_ACCESS buffer GlossyResidual
 {
-    uint glossyTileMask[];
+    uvec4 glossyResidual[]; // binary16 pairs: sky-subtracted signal, then direct lighting and age
 };
+uvec2 PackGlossyHalf4(vec4 v)
+{
+    vec4 c = clamp(v, vec4(-65504.0), vec4(65504.0));
+    return uvec2(packHalf2x16(c.xy), packHalf2x16(c.zw));
+}
 #endif
 #if defined(GLOSSY_UNCOVERED_RESET)
 layout(std430, set = 1, binding = 153) writeonly buffer GlossyUncoveredArgs

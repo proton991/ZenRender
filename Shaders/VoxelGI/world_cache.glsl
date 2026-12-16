@@ -24,6 +24,10 @@ struct WorldCellState
     uint historyWeight; // inherited resolve age for a new cell, then effective diffuse sample count
     uint batchPeak;    // largest indirect path weight in the current resolve batch, float bits
     uint historyPeak;  // largest weight contributing to the accumulated irradiance
+    // All directions resolve together, including zero contributions. Keep the previous
+    // batch's counters separate from samples, which is atomic during accumulation.
+    uint resolvedCount;
+    uint age;
 };
 #ifdef GI_CACHE_WRITE
 layout(std430, set = 1, binding = 76) buffer WorldCacheCells
@@ -63,8 +67,9 @@ vec3 WorldEvaluateRecords(uint slot, vec3 geometric, vec3 normal, uint firstSet,
 {
     vec3 value = vec3(0);
     found      = false;
-    if (slot != 0xffffffffu)
+    if (slot != 0xffffffffu && worldCells[slot].resolvedCount != 0u)
     {
+        found = true;
         vec3 total[3], moment[3];
         vec3 ambient = vec3(1e30), axial = vec3(0);
         for (uint axis = 0u; axis < 3u; ++axis)
@@ -73,11 +78,9 @@ vec3 WorldEvaluateRecords(uint slot, vec3 geometric, vec3 normal, uint firstSet,
             vec3 a = vec3(0), b = vec3(0);
             for (uint set = firstSet; set <= lastSet; set += WORLD_DIRECT_RECORD)
             {
-                uvec4 positive  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u];
-                uvec4 negative  = cacheResolved[slot * GI_CACHE_RECORDS + set + axis * 2u + 1u];
-                a              += positive.z != 0u ? CacheUnpack(positive) : vec3(0);
-                b              += negative.z != 0u ? CacheUnpack(negative) : vec3(0);
-                found           = found || positive.z != 0u || negative.z != 0u;
+                uint address = slot * GI_CACHE_RECORDS + set + axis * 2u;
+                a += CacheUnpack(cacheResolved[address]);
+                b += CacheUnpack(cacheResolved[address + 1u]);
             }
             total[axis]   = a + b;
             moment[axis]  = a - b;
@@ -207,7 +210,7 @@ vec4 WorldFilteredIrradiance(vec3     position,
                 vec2  r       = abs(delta);
                 vec2  tail    = 2.0 - r;
                 vec2  weight  = mix(tail * tail * tail, 4.0 + r * r * (3.0 * r - 6.0), lessThan(r, vec2(1.0)));
-                float count   = float(min(cacheResolved[slot * GI_CACHE_RECORDS].z, worldCells[slot].historyWeight));
+                float count   = float(min(worldCells[slot].resolvedCount, worldCells[slot].historyWeight));
                 float samples = count;
                 // For nonnegative contributions, sum(w)/max(w) is a lower bound on the
                 // effective sample count sum(w)^2/sum(w^2). A rare bright path must not
@@ -396,10 +399,9 @@ bool WorldIndirect(vec3 position, vec3 geometric, vec3 normal, uint minimumUpdat
             uint slot = WorldFind(position, geometric, level + offset, ivec3(0));
             if (slot != 0xffffffffu)
             {
-                uvec4 record = cacheResolved[slot * GI_CACHE_RECORDS + WORLD_SEED_RECORD];
-                found        = record.z >= minimumUpdates;
-                parent       = found && offset != 0;
-                value        = found ? CacheUnpack(record) : vec3(0);
+                found  = worldCells[slot].resolvedCount >= minimumUpdates;
+                parent = found && offset != 0;
+                value  = found ? CacheUnpack(cacheResolved[slot * GI_CACHE_RECORDS + WORLD_SEED_RECORD]) : vec3(0);
             }
         }
     }

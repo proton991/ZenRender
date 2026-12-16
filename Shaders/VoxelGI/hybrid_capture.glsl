@@ -82,7 +82,7 @@ void main()
     uint slot                = valid ? WorldFind(position, ng, WorldLevel(position), ivec3(0)) : 0xffffffffu;
     if (slot != 0xffffffffu)
     {
-        diagnostics[index + 16u] = vec4(position, float(cacheResolved[slot * GI_CACHE_RECORDS].z));
+        diagnostics[index + 16u] = vec4(position, float(worldCells[slot].resolvedCount));
         diagnostics[index + 17u] = vec4(ng, CacheCellSize(WorldLevel(position)));
     }
 #endif

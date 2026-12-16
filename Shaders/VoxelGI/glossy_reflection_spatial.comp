@@ -1,0 +1,350 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define GLOSSY_UNCOVERED_RESET
+#define GLOSSY_HISTORY_READ
+#define GLOSSY_RAW_READ
+#define GLOSSY_FILTER_WRITE
+#define GLOSSY_SPATIAL_INPUTS
+#include "glossy_reflection.glsl"
+
+layout(local_size_x = 8, local_size_y = 16) in;
+const int kGlossyFilterHalo = 16;
+const int kStripHeight      = ZEN_GLOSSY_STRIP_HEIGHT;
+const int kGroupHeight      = int(gl_WorkGroupSize.y);
+const int kSlots            = 8 * (kStripHeight + 2 * kGlossyFilterHalo);
+// Each bit marks two consecutive output rows in a two-cell column.
+shared uint  sActiveColumns[4];
+shared vec4  sValue[kSlots];
+shared uvec2 sDirectMass[kSlots];
+
+vec4 UnpackGlossyHalf4(uvec2 p)
+{
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+void LoadSignal(bool horizontal, uint index, int slot, out vec4 value, out vec4 directMass)
+{
+    if (horizontal)
+    {
+        uvec4 packed = glossyResidual[index];
+        value        = UnpackGlossyHalf4(packed.xy);
+        directMass   = UnpackGlossyHalf4(packed.zw);
+    }
+    else
+    {
+        value      = sValue[slot];
+        directMass = UnpackGlossyHalf4(sDirectMass[slot]);
+    }
+}
+
+// Field-GI mirror fallback (radius 1, never executed on hardware RT where GlossyDeterministicMirror is true).
+// Isolated in its own helper so mirror moments/stdErr never inflate register pressure in the hot rough loop.
+void GlossyFilterMirrorTaps(ivec2          p,
+                            bool           horizontal,
+                            int            centerSlot,
+                            GIDenoiseGuide guide,
+                            vec4           centerMoments,
+                            inout vec4     result,
+                            inout float    total,
+                            inout float    kernelMass)
+{
+    float centerLuma    = GlossyLuma(result.rgb);
+    float variance      = max(centerMoments.x - centerMoments.w * centerMoments.w, 0.0);
+    float centerStdErr  = sqrt(variance / max(centerMoments.z, 1.0));
+    float centerSamples = min(centerMoments.z, 4.0) + max(centerMoments.z - kGlossyHistoryFrames, 0.0);
+    float spatialWeight = exp2(-(0.5 * 1.44269504));
+    for (int dir = -1; dir <= 1; dir += 2)
+    {
+        ivec2 q = p + (horizontal ? ivec2(dir, 0) : ivec2(0, dir));
+        if (!GlossyInView(q))
+        {
+            continue;
+        }
+        kernelMass     += spatialWeight;
+        uint  tapIdx    = GlossyIndex(q);
+        uvec4 tapPosId  = glossyCurrent[tapIdx].position;
+        if (tapPosId.w != guide.identity)
+        {
+            continue;
+        }
+        float          sampleAniso;
+        GIDenoiseGuide sampleGuide = GlossyUnpackGuide(tapPosId, glossyCurrent[tapIdx].normal, sampleAniso);
+        vec4           value;
+        vec4           dm;
+        LoadSignal(horizontal, tapIdx, centerSlot + dir * 8, value, dm);
+        float mass = dm.a;
+        if (mass <= 0.0)
+        {
+            continue;
+        }
+        vec4  sampleMoments = glossyCurrent[tapIdx].moments;
+        float geomWeight    = DenoiseSurfaceWeight(guide, sampleGuide) * DenoiseLobeWeight(guide, sampleGuide)
+                            * float(sampleAniso <= 0.0 && sampleGuide.roughness < glossy.control.w)
+                            * float(abs(centerMoments.y - sampleMoments.y) <= max(.005, .1 * centerMoments.y));
+        if (geomWeight <= 1e-4)
+        {
+            continue;
+        }
+        float sampleLuma      = GlossyLuma(value.rgb);
+        float sampleVariance  = max(sampleMoments.x - sampleMoments.w * sampleMoments.w, 0.0);
+        float sampleStdErr    = sqrt(sampleVariance / max(sampleMoments.z, 1.0));
+        float pairStdErr      = 0.5 * (centerStdErr + sampleStdErr);
+        float lumaScale       = max(max(.02, 2.5 * pairStdErr), .125 * (centerLuma + sampleLuma));
+        float weight          = geomWeight * spatialWeight * (min(sampleMoments.z, 4.0) / max(centerSamples, 1.0))
+                              * exp2((-abs(sampleLuma - centerLuma) * 1.44269504) / lumaScale);
+        result               += value * weight;
+        total                += weight;
+    }
+}
+
+void FilterAxis(ivec2 p, bool horizontal, int centerSlot, out vec4 result, out vec4 filteredDirect)
+{
+    result          = vec4(0.0);
+    filteredDirect  = vec4(0.0);
+    uint  index     = GlossyIndex(p);
+    uvec4 centerPos = glossyCurrent[index].position;
+    if (centerPos.w == 0u)
+    {
+        return;
+    }
+    float          aniso;
+    GIDenoiseGuide guide         = GlossyUnpackGuide(centerPos, glossyCurrent[index].normal, aniso);
+    vec4           centerMoments = glossyCurrent[index].moments;
+    float          centerSlowA   = glossyCurrent[index].slow.a;
+    vec4           centerDM;
+    LoadSignal(horizontal, index, centerSlot, result, centerDM);
+    bool  hasReflectedLights  = GlossyHasReflectedLights();
+    bool  measured            = centerMoments.z > 0.0;
+    bool  mirror              = aniso <= 0.0 && guide.roughness < glossy.control.w;
+    bool  filterDirect        = !mirror && GlossyReceiver(guide, aniso) && hasReflectedLights;
+    vec3  directSum           = filterDirect ? centerDM.rgb : vec3(0.0);
+    float total               = mirror ? float(measured) : centerDM.a;
+    result                   *= total;
+    float kernelMass          = 1.0;
+    float directTotal         = 1.0;
+
+    if (guide.identity != 0u && (measured || !mirror) && !GlossyDeterministicMirror(guide, aniso) && glossy.control.y != 0.0)
+    {
+        if (mirror)
+        {
+            GlossyFilterMirrorTaps(p, horizontal, centerSlot, guide, centerMoments, result, total, kernelMass);
+        }
+        else
+        {
+            float effRough = GlossyEffectiveRoughness(guide.roughness, aniso);
+            float roughFraction =
+                clamp((effRough - glossy.control.w) / max(glossy.control.z - glossy.control.w, 1e-4), 0.0, 1.0);
+            float viewDist     = max(length(guide.position - sceneUbo.viewPosition.xyz), 0.01);
+            float axisDistance = unpackHalf2x16(floatBitsToUint(glossyRaw[2u * index + 1u].x)).y;
+            float hitDist      = axisDistance >= 0.0 ? axisDistance : centerMoments.y;
+            float hitFactor    = hitDist > 0.0 ? clamp(hitDist / (hitDist + 0.4 * viewDist), 0.15, 1.0)
+                                               : (axisDistance == 0.0 || centerSlowA > 0.1 ? 1.0 : 0.25);
+            float coneFactor   = clamp(sqrt(max(roughFraction, 0.04)) * hitFactor, 0.10, 1.0);
+            int   radius       = int(round(mix(1.0, 5.0, coneFactor)));
+            float spatialSigma = mix(1.0, 3.6, coneFactor);
+            vec3  centerLobe   = reflect(-DenoiseView(guide.position), guide.normal);
+            {
+                ivec2 axis = horizontal ? ivec2(1, 0) : ivec2(0, 1);
+                ivec2 q    = GlossyInView(p + axis) ? (p + axis) : (p - axis);
+                if (GlossyInView(q))
+                {
+                    uint           nIdx = GlossyIndex(q);
+                    float          nAniso;
+                    GIDenoiseGuide neighbor =
+                        GlossyUnpackGuide(glossyCurrent[nIdx].position, glossyCurrent[nIdx].normal, nAniso);
+                    if (neighbor.identity == 0u && (glossy.extent.z & 8u) == 0u)
+                    {
+                        neighbor = GlossyGuide(GlossyPixel(q));
+                    }
+                    if (DenoiseSurfaceWeight(guide, neighbor) > 0.0)
+                    {
+                        vec3  axis1     = reflect(-DenoiseView(neighbor.position), neighbor.normal);
+                        vec3  target    = guide.position + centerLobe * hitDist;
+                        vec3  incident  = hitDist > 0.0 ? normalize(target - neighbor.position) : centerLobe;
+                        float stepAngle = length(axis1 - incident);
+                        float cone      = 2.0 * atan(effRough * effRough);
+                        // Reconstruct at the angular resolution of the VNDF observations.
+                        // Longer history improves their mean without narrowing each ray's footprint.
+                        float observations = clamp(centerMoments.z, 1.0, kGlossyHistoryFrames);
+                        float width        = cone / max(stepAngle * sqrt(observations), 1e-5);
+                        spatialSigma       = max(spatialSigma, min(width, 6.0));
+                        radius             = max(radius, int(ceil(2.5 * spatialSigma)));
+                    }
+                }
+            }
+            float invSigmaSqLog2 = (0.5 * 1.44269504) / (spatialSigma * spatialSigma);
+            float directSigma    = 0.75;
+            if (filterDirect)
+            {
+                float alpha = effRough * effRough;
+                if (glossy.projection.y == 0.0)
+                {
+                    directSigma = clamp(
+                        (axisDistance > 0.0 ? axisDistance : 0.25 * viewDist) * 1.1 * alpha * glossy.projection.x, 0.75, 12.0);
+                }
+                else
+                {
+                    float directRatio = axisDistance > 0.0 ? clamp(axisDistance / (viewDist + axisDistance), 0.05, 0.75) : 0.25;
+                    directSigma       = clamp(glossy.projection.x * 1.1 * alpha * directRatio, 0.75, 12.0);
+                }
+            }
+            int   directRadius          = filterDirect ? clamp(int(ceil(3.0 * directSigma)), 2, kGlossyFilterHalo) : 0;
+            float directInvSigmaSqLog2  = (0.5 * 1.44269504) / (directSigma * directSigma);
+            float directEdgeFloor       = exp2(-directInvSigmaSqLog2 * float((directRadius + 1) * (directRadius + 1)));
+            float directCenterW         = max(1.0 - directEdgeFloor, 1e-4);
+            directSum                  *= directCenterW;
+            directTotal                 = directCenterW;
+            int   loopRadius            = min(max(radius, directRadius), kGlossyFilterHalo);
+            float planeLimit            = DenoisePlaneLimit(guide.position);
+            for (int dir = -1; dir <= 1; dir += 2)
+            {
+                bool directConnected = filterDirect;
+                for (int step = 1; step <= loopRadius; ++step)
+                {
+                    int   offset = dir * step;
+                    ivec2 q      = p + (horizontal ? ivec2(offset, 0) : ivec2(0, offset));
+                    if (!GlossyInView(q))
+                    {
+                        break;
+                    }
+                    float offsetSq       = float(step * step);
+                    float spatialWeight  = step <= radius ? exp2(-invSigmaSqLog2 * offsetSq) : 0.0;
+                    kernelMass          += spatialWeight;
+                    uint tapIdx          = GlossyIndex(q);
+                    vec4 value;
+                    vec4 tapDM;
+                    LoadSignal(horizontal, tapIdx, centerSlot + offset * 8, value, tapDM);
+                    if (!directConnected && tapDM.a <= 0.0)
+                    {
+                        continue;
+                    }
+                    uvec4 tapPosId = glossyCurrent[tapIdx].position;
+                    if (tapPosId.w != guide.identity)
+                    {
+                        directConnected = false;
+                        if (step > radius)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    float          sampleAniso;
+                    GIDenoiseGuide sampleGuide = GlossyUnpackGuide(tapPosId, glossyCurrent[tapIdx].normal, sampleAniso);
+                    float          geomWeight =
+                        GlossyRoughSurfaceWeight(guide, aniso, sampleGuide, sampleAniso, centerLobe, planeLimit, 0.40, true);
+                    if (!GlossyReceiver(sampleGuide, sampleAniso))
+                    {
+                        directConnected = false;
+                    }
+                    if (geomWeight <= 1e-4)
+                    {
+                        directConnected = false;
+                        if (step > radius)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (step <= radius && tapDM.a > 0.0)
+                    {
+                        float weight  = geomWeight * spatialWeight * tapDM.a;
+                        result       += value * weight;
+                        total        += weight;
+                    }
+                    if (directConnected && step <= directRadius)
+                    {
+                        float dw     = geomWeight * max(exp2(-directInvSigmaSqLog2 * offsetSq) - directEdgeFloor, 0.0);
+                        directSum   += tapDM.rgb * dw;
+                        directTotal += dw;
+                    }
+                }
+            }
+        }
+    }
+
+    result         /= max(total, 1e-20);
+    filteredDirect  = vec4(filterDirect ? directSum / directTotal : vec3(0), total / kernelMass);
+}
+
+// Preserve the original separable kernel, including uninterrupted surface support
+// for direct lighting. Duplicate only the bordering rows between independent strips.
+void main()
+{
+    if (gl_GlobalInvocationID == uvec3(0u))
+    {
+        glossyUncoveredArgs = uvec4(0u, 1u, 1u, 0u);
+    }
+    // Each 8x16 workgroup produces two bands, with 12 KiB of shared signal storage.
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(8, kStripHeight);
+    ivec2 p    = base + ivec2(gl_LocalInvocationID.xy);
+    int   lane = int(gl_LocalInvocationIndex);
+    if (lane < 4)
+    {
+        sActiveColumns[lane] = 0u;
+    }
+    barrier();
+    // The outermost Catmull-Rom and fallback taps are two cells from a receiver.
+    // Include a one-block border and dilate the receiver mask by one block.
+    const int width = 6;
+    if (lane < width * (kStripHeight / 2 + 2))
+    {
+        ivec2 local = ivec2(lane % width, lane / width) - 1;
+        ivec2 block = ivec2(gl_WorkGroupID.xy) * ivec2(4, kStripHeight / 2) + local;
+        ivec2 tile  = block >> 2;
+        ivec2 grid  = ivec2((glossy.extent.xy + 7u) >> 3u);
+        if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, grid)))
+        {
+            uint mask = glossyTileMask[tile.y * grid.x + tile.x];
+            int  bit  = (block.y & 3) * 4 + (block.x & 3);
+            if ((mask & (1u << bit)) != 0u)
+            {
+                uint rows = (7u << uint(local.y + 1)) >> 2u;
+                for (int col = max(0, local.x - 1); col <= min(3, local.x + 1); ++col)
+                {
+                    atomicOr(sActiveColumns[col], rows);
+                }
+            }
+        }
+    }
+    barrier();
+    uint activeRows = sActiveColumns[gl_LocalInvocationID.x / 2u] & ((1u << (kStripHeight / 2)) - 1u);
+    int  centerSlot = lane + kGlossyFilterHalo * 8;
+    bool filterRows = glossy.control.y != 0.0 && activeRows != 0u;
+    if (filterRows)
+    {
+        for (int slot = lane; slot < kSlots; slot += 8 * kGroupHeight)
+        {
+            int   row = slot / 8;
+            ivec2 q   = p + ivec2(0, (slot - centerSlot) / 8);
+            // A horizontal signal can feed any output within +/-16 cells. Each mask bit
+            // spans two rows. Account for the top halo when centering that interval.
+            uint       consumers  = (activeRows << kGlossyFilterHalo) >> (row / 2);
+            const uint kernelMask = (1u << (kGlossyFilterHalo + 1)) - 1u;
+            if (GlossyInView(q) && (consumers & kernelMask) != 0u)
+            {
+                vec4 value;
+                vec4 dm;
+                FilterAxis(q, true, slot, value, dm);
+                sValue[slot]      = value;
+                sDirectMass[slot] = PackGlossyHalf4(dm);
+            }
+        }
+    }
+    barrier();
+    for (int j = 0; j < kStripHeight; j += kGroupHeight, p.y += kGroupHeight, centerSlot += 8 * kGroupHeight)
+    {
+        if (!GlossyInView(p))
+        {
+            break;
+        }
+        vec4 value = vec4(0.0);
+        vec4 dm    = vec4(0.0);
+        if ((activeRows & (1u << ((gl_LocalInvocationID.y + uint(j)) / 2u))) != 0u)
+        {
+            FilterAxis(p, !filterRows, centerSlot, value, dm);
+        }
+        uint index                    = GlossyIndex(p);
+        glossyOutput[2u * index]      = value;
+        glossyOutput[2u * index + 1u] = dm;
+    }
+}

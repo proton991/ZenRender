@@ -4,7 +4,11 @@
 #include "../VoxelGI/hybrid_provider.glsl"
 #include "light_occluders.glsl"
 #include "ZenRender/Features/Shared/ReceiverVisibility.h"
+#ifdef RECEIVER_VISIBILITY_WIDE
+layout(local_size_x = ZEN_RECEIVER_WIDE_GROUP_SIZE, local_size_y = ZEN_RECEIVER_WIDE_GROUP_SIZE) in;
+#else
 layout(local_size_x = ZEN_RECEIVER_VISIBILITY_STRIDE, local_size_y = ZEN_RECEIVER_VISIBILITY_STRIDE) in;
+#endif
 layout(set = 1, binding = 0) uniform sampler2D receiverPosition;
 layout(set = 1, binding = 1) uniform sampler2D receiverNormal;
 layout(set = 1, binding = 2) uniform usampler2D receiverSurface;
@@ -24,18 +28,26 @@ shared uint sTileMaxN[3];
 shared uint sTileHasReceiver;
 shared uint sTileInsideAABB;
 shared uint sTileActiveMask[2];
-shared uint sTileOccludedMask[2];
+shared uint sTileBlockedLights;
 // Per-light 2-bit encoding in (x, y) for scene lights 0..31:
 //   (0, 0): not eligible / zero contribution
 //   (1, 0): exact binary occluded (0)
 //   (1, 1): exact binary unobstructed (1)
-//   (0, 1): fractional/chromatic transmittance (deferred evaluates exact RGB)
+//   (0, 1): fractional/chromatic transmittance (deferred traces uncached RGB)
 // With fewer than 32 scene lights, bit 31 of (x, y) carries the camera light with the same 2-bit code.
-// With 32 scene lights (WIDE), z carries: 0 = exact 0, 1 = exact 1, 2 = fractional RGB.
+// At 32 scene lights z carries the camera code (0 = occluded, 1 = visible, 2 = fractional).
+// In transmissive scenes below the camera spill limit, shade each light while its
+// exact RGB visibility is in registers. Retain blocked bits for forward overlays.
 #ifdef RECEIVER_VISIBILITY_WIDE
+#    include "../SceneRenderer/deferred_direct.glsl"
+layout(set = 1, binding = 7) uniform sampler2D receiverRoughness;
 layout(set = 1, binding = 5, rgba32ui) uniform writeonly uimage2D receiverVisibility;
 #else
 layout(set = 1, binding = 5, rg32ui) uniform writeonly uimage2D receiverVisibility;
+#endif
+
+#ifdef RECEIVER_VISIBILITY_SAMPLED
+#    include "receiver_light_sampling.glsl"
 #endif
 
 uint FloatToOrderedUint(float f)
@@ -129,13 +141,13 @@ void main()
     }
     if (lane < 2u)
     {
-        sTileActiveMask[lane]   = 0u;
-        sTileOccludedMask[lane] = 0u;
+        sTileActiveMask[lane] = 0u;
     }
     if (lane == 0u)
     {
-        sTileHasReceiver = 0u;
-        sTileInsideAABB  = 1u;
+        sTileHasReceiver   = 0u;
+        sTileBlockedLights = 0u;
+        sTileInsideAABB    = 1u;
     }
     barrier();
 
@@ -244,30 +256,19 @@ void main()
 
             if (lightActive)
             {
-                uint word = slot >> 5u;
-                uint bit  = 1u << (slot & 31u);
-                atomicOr(sTileActiveMask[word], bit);
+                uint word         = slot >> 5u;
+                uint bit          = 1u << (slot & 31u);
+                bool fullOccluded = false;
                 bool hasShadows = gi.limits.z > 0.5 && (slot == lightCount || light.coneShadow.z > 0.0);
 #ifdef RECEIVER_VISIBILITY_REFINE
                 LightOccluder blocker = LightOccluder(vec4(0), vec4(0), vec4(0));
                 if (hasShadows)
                 {
                     uvec2 tiles     = (uvec2(extent) + ZEN_RECEIVER_VISIBILITY_STRIDE - 1u) / ZEN_RECEIVER_VISIBILITY_STRIDE;
-                    uint  tileBase  = gl_WorkGroupID.y * tiles.x + gl_WorkGroupID.x;
+                    uvec2 tile      = gl_GlobalInvocationID.xy / ZEN_RECEIVER_VISIBILITY_STRIDE;
+                    uint  tileBase  = tile.y * tiles.x + tile.x;
                     uint  tileCount = tiles.x * tiles.y;
                     uvec2 triangle  = tileBlockers[slot * tileCount + tileBase];
-                    if (triangle.x == 0xffffffffu)
-                    {
-                        const ivec2 neighborOffsets[4] = {ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1)};
-                        for (int n = 0; n < 4 && triangle.x == 0xffffffffu; ++n)
-                        {
-                            ivec2 nt = ivec2(gl_WorkGroupID.xy) + neighborOffsets[n];
-                            if (all(greaterThanEqual(nt, ivec2(0))) && all(lessThan(nt, ivec2(tiles))))
-                            {
-                                triangle = tileBlockers[slot * tileCount + uint(nt.y) * tiles.x + uint(nt.x)];
-                            }
-                        }
-                    }
                     if (triangle.x != 0xffffffffu)
                     {
                         blocker = local ? LocalLightOccluderTriangle(uvec4(triangle, 0u, 0u), light.positionRange.xyz)
@@ -287,7 +288,6 @@ void main()
                     }
                     sTileBlockers[slot] = blocker;
 
-                    bool fullOccluded = false;
                     if (local)
                     {
                         vec3 L = light.positionRange.xyz;
@@ -303,16 +303,22 @@ void main()
                     {
                         fullOccluded = BoxFullyOccludedDirectional(blocker, -light.directionType.xyz, tileMinP, tileMaxP);
                     }
-                    if (fullOccluded)
-                    {
-                        atomicOr(sTileOccludedMask[word], bit);
-                    }
                 }
                 else
                 {
                     sTileBlockers[slot] = blocker;
                 }
 #endif
+                // Publish a proven blocker once for all receivers. Forward materials
+                // can reuse it even when the deferred normal faces away from the light.
+                if (!fullOccluded)
+                {
+                    atomicOr(sTileActiveMask[word], bit);
+                }
+                else if (slot < MAX_SCENE_LIGHTS)
+                {
+                    atomicOr(sTileBlockedLights, slot == lightCount ? 0x80000000u : bit);
+                }
             }
         }
     }
@@ -323,19 +329,42 @@ void main()
         uvec4 visibility = uvec4(0u);
         if (hasReceiver)
         {
-            for (uint word = 0u; word < 2u; ++word)
+#ifdef RECEIVER_VISIBILITY_WIDE
+#    ifdef RECEIVER_VISIBILITY_SAMPLED
+            const bool shadeDirect = true;
+#    else
+            bool         shadeDirect = kTraceMaterialLayers && lightCount < MAX_SCENE_LIGHTS;
+#    endif
+            vec3         direct      = vec3(0.0);
+            DeferredBRDF material;
+            if (shadeDirect)
             {
-                uint activeMask   = sTileActiveMask[word];
-                uint occludedMask = sTileOccludedMask[word];
+                material = DeferredMaterial(position, normal, texelFetch(receiverAlbedo, p, 0).rgb,
+                                            texelFetch(receiverRoughness, p, 0).rg);
+            }
+#endif
+            visibility.x = sTileBlockedLights;
+            for (uint word = 0u; word <= (lightCount >> 5u); ++word)
+            {
+                uint activeMask = sTileActiveMask[word];
+#ifdef RECEIVER_VISIBILITY_SAMPLED
+                uint  sampledBit = 0u;
+                float inversePdf = 1.0;
+                // The second word only holds the camera light at maximum scene capacity.
+                if (word == 0u && gi.limits.z > 0.5)
+                {
+                    activeMask = SampleLocalLights(activeMask, lightCount, material, position, surfaceNormal, uvec2(p),
+                                                   visibility.x, sampledBit, inversePdf);
+                }
+#endif
                 while (activeMask != 0u)
                 {
-                    uint       slot  = (word << 5u) + uint(findLSB(activeMask));
-                    uint       bit   = 1u << (slot & 31u);
-                    activeMask      &= activeMask - 1u;
-                    int        index = slot == lightCount ? MAX_SCENE_LIGHTS : int(slot);
-                    SceneLight light = index == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[index];
-                    int        type  = int(light.directionType.w);
-                    bool       local = type != 0;
+                    uint slot         = (word << 5u) + uint(findLSB(activeMask));
+                    activeMask       &= activeMask - 1u;
+                    int        index  = slot == lightCount ? MAX_SCENE_LIGHTS : int(slot);
+                    SceneLight light  = index == MAX_SCENE_LIGHTS ? sceneUbo.cameraLight : sceneUbo.lights[index];
+                    int        type   = int(light.directionType.w);
+                    bool       local  = type != 0;
                     vec3       direction;
                     if (!local)
                     {
@@ -374,67 +403,82 @@ void main()
                         direction = toLight;
                     }
 
-                    bool exactBinary = true;
-                    bool visible     = true;
+                    vec3 transmittance = vec3(1.0);
+                    bool exactBinary   = true;
+                    bool visible       = true;
                     if (gi.limits.z > 0.5 && (index == MAX_SCENE_LIGHTS || light.coneShadow.z > 0.0))
                     {
-                        if ((occludedMask & bit) != 0u)
+                        float distanceToLight = 1e20;
+                        vec3  rayOrigin = HardwareLightRayOrigin(position, surfaceNormal, light, direction, distanceToLight);
+                        float end;
+                        if (HardwareRayInterval(rayOrigin, direction, distanceToLight, end))
                         {
-                            visible = false;
-                        }
-                        else
-                        {
-                            float distanceToLight = 1e20;
-                            vec3  rayOrigin       = HardwareLightRayOrigin(position, surfaceNormal, light, direction, distanceToLight);
-                            float end;
-                            if (HardwareRayInterval(rayOrigin, direction, distanceToLight, end))
+                            bool blocked = false;
+                            if (local)
                             {
-                                vec3 transmittance = vec3(0.0);
-                                bool blocked       = false;
-                                if (local)
-                                {
-                                    vec3  delta    = direction * end;
-                                    float maxCoord = max(max(length(rayOrigin + delta), length(rayOrigin)), 1.0);
+                                vec3  delta    = direction * end;
+                                float maxCoord = max(max(length(rayOrigin + delta), length(rayOrigin)), 1.0);
 #ifdef RECEIVER_VISIBILITY_REFINE
-                                    blocked = SegmentHitsLocalOccluder(sTileBlockers[slot], delta, end, maxCoord);
+                                blocked = SegmentHitsLocalOccluder(sTileBlockers[slot], delta, end, maxCoord);
 #endif
-                                    if (!blocked)
-                                    {
-                                        blocked = CachedLightOccludedSegment(index, delta, end, maxCoord);
-                                    }
-                                }
-                                else
-                                {
-#ifdef RECEIVER_VISIBILITY_REFINE
-                                    LightOccluder tileBlocker = sTileBlockers[slot];
-                                    blocked = tileBlocker.origin.w > 0.0 && SegmentHitsOccluder(tileBlocker, rayOrigin, direction * end);
-#endif
-                                }
+#ifndef RECEIVER_VISIBILITY_SAMPLED
                                 if (!blocked)
                                 {
-                                    transmittance = HardwareRayTransmittanceInterval(rayOrigin, direction, end);
+                                    blocked = CachedLightOccludedSegment(index, delta, end, maxCoord);
                                 }
-                                bool exactZero = all(lessThanEqual(transmittance, vec3(0.0)));
-                                bool exactOne  = all(greaterThanEqual(transmittance, vec3(1.0)));
-                                exactBinary    = exactZero || exactOne;
-                                visible        = exactOne || !exactBinary;
+#endif
                             }
+                            else
+                            {
+#ifdef RECEIVER_VISIBILITY_REFINE
+                                LightOccluder tileBlocker = sTileBlockers[slot];
+                                blocked =
+                                    tileBlocker.origin.w > 0.0 && SegmentHitsOccluder(tileBlocker, rayOrigin, direction * end);
+#endif
+                            }
+                            transmittance  = blocked ? vec3(0.0) : HardwareRayTransmittanceInterval(rayOrigin, direction, end);
+                            bool exactZero = all(lessThanEqual(transmittance, vec3(0.0)));
+                            bool exactOne  = all(greaterThanEqual(transmittance, vec3(1.0)));
+                            exactBinary    = exactZero || exactOne;
+                            visible        = exactOne || !exactBinary;
                         }
                     }
-                    if (index == MAX_SCENE_LIGHTS)
-                    {
 #ifdef RECEIVER_VISIBILITY_WIDE
-                        visibility.z = exactBinary ? uint(visible) : 2u;
-#else
-                        visibility.xy |= uvec2(uint(exactBinary), uint(visible)) << 31u;
+                    if (shadeDirect && visible)
+                    {
+                        vec3  L;
+                        float distanceToLight;
+                        vec3  radiance = EvaluateLight(light, position, L, distanceToLight);
+                        float NdotL    = max(dot(normal, L), 0.0);
+                        if (NdotL > 0.0 && any(greaterThan(radiance, vec3(0.0))))
+                        {
+#    ifdef RECEIVER_VISIBILITY_SAMPLED
+                            if (sampledBit == (1u << (slot & 31u)))
+                            {
+                                radiance *= inversePdf;
+                            }
+#    endif
+                            direct += DeferredLightResponse(material, L, NdotL) * radiance * NdotL * transmittance;
+                        }
+                    }
 #endif
+                    if (index == MAX_SCENE_LIGHTS && lightCount == MAX_SCENE_LIGHTS)
+                    {
+                        visibility.z = exactBinary ? uint(visible) : 2u;
                     }
                     else
                     {
-                        visibility.xy |= uvec2(uint(exactBinary), uint(visible)) << uint(index);
+                        visibility.xy |= uvec2(uint(exactBinary), uint(visible)) << uint(min(index, MAX_SCENE_LIGHTS - 1));
                     }
                 }
             }
+#ifdef RECEIVER_VISIBILITY_WIDE
+            if (shadeDirect)
+            {
+                visibility = uvec4(visibility.x & ~visibility.y, floatBitsToUint(direct));
+                visibility.w |= kReceiverDirectBit;
+            }
+#endif
         }
         imageStore(receiverVisibility, p, visibility);
     }

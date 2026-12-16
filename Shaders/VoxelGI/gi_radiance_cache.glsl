@@ -29,7 +29,7 @@ layout(std430, set = 1, binding = 71) CACHE_ACCESS buffer GICacheKeys
 #ifdef GI_CACHE_KEY64
     uint64_t cacheKeys[];
 #else
-    uvec2 cacheKeys[]; // Keep the same 40-byte entry budget on both capability paths.
+    uvec2 cacheKeys[]; // Use the same key stride on both capability paths.
 #endif
 };
 #ifndef GI_CACHE_PORTABLE_LOOKUP
@@ -40,7 +40,7 @@ layout(std430, set = 1, binding = 72) CACHE_ACCESS buffer GICacheAccumulation
 #endif
 layout(std430, set = 1, binding = 73) CACHE_ACCESS buffer GICacheResolved
 {
-    uvec4 cacheResolved[];
+    uvec2 cacheResolved[];
 };
 
 int CacheLevel(vec3 position, vec3 camera)
@@ -126,7 +126,7 @@ uint CacheFind(CacheKey key)
     }
     return found;
 }
-vec3 CacheUnpack(uvec4 data)
+vec3 CacheUnpack(uvec2 data)
 {
     vec2 chroma = unpackHalf2x16(data.x);
     vec3 color  = vec3(chroma, max(0.0, 1.0 - chroma.x - chroma.y));

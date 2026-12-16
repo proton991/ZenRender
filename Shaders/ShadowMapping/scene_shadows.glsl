@@ -1,6 +1,7 @@
 #ifndef ZEN_SCENE_SHADOWS
 #define ZEN_SCENE_SHADOWS
 #include "../Common/scene_lighting.glsl"
+#include "ZenRender/Features/Shared/ReceiverVisibility.h"
 #if defined(PIPELINE_SHADOWS)
 #    include "../VoxelGI/hybrid_provider.glsl"
 #    include "light_occluders.glsl"

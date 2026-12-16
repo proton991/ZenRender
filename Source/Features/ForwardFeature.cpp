@@ -348,47 +348,47 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
         DrawScattering(graph, scene, view, lighting, targets, state.m_pColorSampler, opaqueDraws);
     }
 
-    for (uint32_t stage = 0; stage < 4; ++stage)
+    // The refraction source must be complete before any depth-writing transmission.
+    // Alpha blending (including transmissive BLEND) then tests against the resolved depth.
+    constexpr uint32_t topologyCount = 3;
+    constexpr uint32_t blendStage    = 2 * topologyCount;
+    for (uint32_t stage = 0; stage <= blendStage; ++stage)
     {
-        if (stage == 3)
+        const bool transparent = stage >= topologyCount;
+        const bool blend       = stage == blendStage;
+        if (stage == topologyCount)
         {
-
             PrepareTransparency(graph, view, targets, color, state.m_pTransmissionSampler);
         }
-        uint32_t   first  = 0;
-        const bool gpuRun = stage == 3 && bool(gpuForward);
+        const HeapVector<SceneMeshDraw>& depthDraws = stage < topologyCount ? *opaqueDraws[stage]
+                                                    : blend ? noDraws
+                                                            : state.m_forwardDraws.transmission[stage - topologyCount];
+        uint32_t                         first      = 0;
+        const bool                       gpuRun     = blend && bool(gpuForward);
         if (gpuRun)
         {
             const sg::CameraUniformData& camera = *reinterpret_cast<const sg::CameraUniformData*>(scene.GetCameraUniformData());
             state.m_forwardGPUDraws.Emit(*state.m_pRenderDevice, graph, gpuForward, view.GetDepthTarget(), width, height,
                                          camera.projViewMatrix);
         }
-        bool pending = stage < 3 ? !opaqueDraws[stage]->empty() : gpuRun || !translucentDepths.empty();
+        bool pending = blend ? gpuRun || !translucentDepths.empty() : !depthDraws.empty();
         while (pending)
         {
             HeapVector<SceneMeshDraw> draws;
-            const ForwardDrawBatch*   batch =
-                stage == 3 && !gpuRun && cachedRuns ? &state.m_forwardDraws.batches[first] : nullptr;
-            const sg::MeshTopology topology = stage < 3        ? static_cast<sg::MeshTopology>(stage)
-                                            : gpuRun           ? sg::MeshTopology::Triangles
-                                            : batch != nullptr ? batch->topology
-                                                               : translucentDepths[first].draw.topology;
-            const bool             writeDepth =
-                stage < 3
-                || (!gpuRun
-                    && (batch != nullptr
-                            ? batch->writeDepth
-                            : scene.GetMaterialsData()[translucentDepths[first].draw.materialIndex].surfaceProperties.y
-                                  != static_cast<float>(sg::AlphaMode::Blend)));
-            const bool sortedRun = batch != nullptr && batch->sorted;
-            const bool splitCore =
-                stage == 3 && topology == sg::MeshTopology::Triangles
+            const ForwardDrawBatch*   batch = blend && !gpuRun && cachedRuns ? &state.m_forwardDraws.batches[first] : nullptr;
+            const sg::MeshTopology    topology  = !blend           ? static_cast<sg::MeshTopology>(stage % topologyCount)
+                                                : gpuRun           ? sg::MeshTopology::Triangles
+                                                : batch != nullptr ? batch->topology
+                                                                   : translucentDepths[first].draw.topology;
+            const bool                sortedRun = batch != nullptr && batch->sorted;
+            const bool                splitCore =
+                blend && topology == sg::MeshTopology::Triangles
                 && (gpuRun ? gpuForward.splitCore
                     : batch != nullptr
                         ? batch->splitCore
                         : scene.GetMaterialsData()[translucentDepths[first].draw.materialIndex].textureSampling.z > 0.0f);
             const bool basicPBR =
-                stage == 3
+                blend
                 && (gpuRun
                     || (batch != nullptr
                             ? batch->basicPBR
@@ -397,9 +397,9 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
             {
                 pending = false;
             }
-            else if (stage < 3)
+            else if (!blend)
             {
-                draws   = *opaqueDraws[stage];
+                draws   = depthDraws;
                 pending = false;
             }
             else if (batch != nullptr)
@@ -412,9 +412,6 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
             {
                 // An unavailable sorted index buffer keeps the original per-triangle draw order.
                 while (first < translucentDepths.size() && translucentDepths[first].draw.topology == topology
-                       && (scene.GetMaterialsData()[translucentDepths[first].draw.materialIndex].surfaceProperties.y
-                           != static_cast<float>(sg::AlphaMode::Blend))
-                              == writeDepth
                        && IsBasicForwardMaterial(scene.GetMaterialsData()[translucentDepths[first].draw.materialIndex])
                               == basicPBR
                        && (topology == sg::MeshTopology::Triangles
@@ -469,11 +466,11 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
                 forward.SetShaderProgramName(NameID(name));
             }
             forward.SetShaderProgramName(MaterialUVShaderName(forward.shaderProgramName, scene.GetUVSetCount()));
-            forward.SetPassTag(stage < 3 ? "ForwardOpaque" : "ForwardTranslucent");
+            forward.SetPassTag(transparent ? "ForwardTranslucent" : "ForwardOpaque");
             forward.SetPipelineStates(
-                ForwardPipeline(topology, writeDepth && (!lighting.prefilled || stage != triangles), splitCore, stage == 3));
+                ForwardPipeline(topology, !blend && (!lighting.prefilled || stage != triangles), splitCore, transparent));
             forward.SetRenderArea(0, 0, width, height);
-            forward.AddColorOutput(stage == 3 ? targets.displayColor : color, RHIRenderTargetLoadOp::eLoad);
+            forward.AddColorOutput(transparent ? targets.displayColor : color, RHIRenderTargetLoadOp::eLoad);
             forward.AddDepthStencilOutput(view.GetDepthTarget(), RHIRenderTargetLoadOp::eLoad, RHIRenderTargetStoreOp::eStore);
 
             BindForwardScene(forward, scene, state.m_pColorSampler, lighting.sources);
@@ -513,7 +510,7 @@ ForwardColor ForwardFeature::Draw(RenderGraph&              graph,
             {
                 graph.AddGraphicsPass(std::move(forward))
                     .RecordPassCommands([draws         = std::move(draws), captureExtent,
-                                         displayLinear = stage == 3 && displayTransparency](RDGPassCmdEncoder& encoder) {
+                                         displayLinear = transparent && displayTransparency](RDGPassCmdEncoder& encoder) {
                         RecordForwardDraws(encoder, draws, displayLinear, captureExtent);
                     });
             }

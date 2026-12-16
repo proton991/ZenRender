@@ -13,14 +13,17 @@ layout(set = 1, binding = 161, rg16f) writeonly uniform image2D probeNoise;
 #endif
 layout(local_size_x = ZEN_SCREEN_PROBE_SPACING, local_size_y = ZEN_SCREEN_PROBE_SPACING) in;
 #include "screen_probe_footprint.glsl"
+layout(constant_id = 0) const bool kFastProbeGather = false;
 const uint kProbeSubtileWidth = ZEN_SCREEN_PROBE_SPACING / 2u;
 const uint kProbeSubtileArea  = kProbeSubtileWidth * kProbeSubtileWidth;
-// Store all 98 footprint slots directly in compact SoA SMEM (2,432 B, 2,560 B aligned -> 3 CTAs/SM
-// even inside Blackwell's 8 KB/SM carveout) with zero overflow code or ProbeTileFootprint in the gather loop.
+// Each valid tap serves up to 256 receivers. Stage its coefficients once beside
+// its footprint. The masks exclude invalid taps. With 98 taps the entire group
+// uses 14,976 bytes, within the 16 KiB Vulkan shared-memory minimum.
 shared float gatherPosX[kProbeFootprints];
 shared float gatherPosY[kProbeFootprints];
 shared float gatherPosZ[kProbeFootprints];
 shared uint  gatherId[kProbeFootprints];
+shared vec4  gatherCoefficients[kProbeFootprints * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS];
 shared uint  gatherOctNorm[kProbeFootprints];
 shared uint  gatherRelSpacing[kProbeFootprints];
 shared uint  gatherMask[kProbeMaskWords];
@@ -83,6 +86,11 @@ void ProbeLoadGatherFootprints()
             gatherOctNorm[tap]    = packUnorm2x16(EncodeGBufferNormal(probe.normal.xyz));
             gatherRelSpacing[tap] = packSnorm2x16((pixel - tileCenter) * (invSpacing * 0.4));
             ProbeMaskGatherSlot(tap, pixel);
+            for (uint i = 0u; i < ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS; ++i)
+            {
+                gatherCoefficients[tap * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + i] =
+                    filteredProbeLighting[index * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS + i];
+            }
         }
     }
     barrier();
@@ -106,12 +114,12 @@ vec2 GatherMyRel(uint lane)
 
 vec3 EvaluateFilteredSignal(uint baseAddr, float normalOffset, vec3 baseNormal, out float extra)
 {
-    vec4  c0 = filteredProbeLighting[baseAddr + 0u];
-    vec4  c1 = filteredProbeLighting[baseAddr + 1u];
+    vec4  c0 = gatherCoefficients[baseAddr + 0u];
+    vec4  c1 = gatherCoefficients[baseAddr + 1u];
     float r  = max(dot(c0.xyz, baseNormal), 0.0) + c0.w * normalOffset;
     float g  = max(dot(c1.xyz, baseNormal), 0.0) + c1.w * normalOffset;
-    vec4  c2 = filteredProbeLighting[baseAddr + 2u];
-    vec4  c3 = filteredProbeLighting[baseAddr + 3u];
+    vec4  c2 = gatherCoefficients[baseAddr + 2u];
+    vec4  c3 = gatherCoefficients[baseAddr + 3u];
     float b  = max(dot(c2.xyz, baseNormal), 0.0) + c2.w * normalOffset;
     extra    = c3.w;
     return max(c3.rgb + vec3(r, g, b), vec3(0.0));
@@ -167,7 +175,10 @@ void main()
                     }
                     vec2  axisWeight = ProbeCubicWeight(ad);
                     float rawSpatial = axisWeight.x * axisWeight.y;
-                    float spatial    = max(rawSpatial - 0.003, 0.0);
+                    // The tent uses only the nearest cell in each direction. Retain the wider
+                    // cubic support for thin receivers with no compatible tap in that cell.
+                    vec2  tent       = max(vec2(1.0) - ad, vec2(0.0));
+                    float spatial    = kFastProbeGather ? tent.x * tent.y : max(rawSpatial - 0.003, 0.0);
                     if (spatial <= 0.0 && (total > 0.0 || rawSpatial <= fallbackW))
                     {
                         continue;
@@ -210,7 +221,7 @@ void main()
                         }
                         continue;
                     }
-                    uint baseAddr = ProbeFootprintIndex(tap) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
+                    uint baseAddr = tap * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
 
                     first        += weight * delta;
                     second       += weight * vec3(delta.x * delta.x, delta.x * delta.y, delta.y * delta.y);
@@ -245,35 +256,38 @@ void main()
                 bounce         *= invTotal;
                 measuredNoise  *= invTotal;
                 age            *= invTotal;
-                vec2  center        = first * invTotal;
-                vec3  covariance    = second * invTotal - vec3(center.x * center.x, center.x * center.y, center.y * center.y);
-                float pixelVariance = 1.0 / (12.0 * float(screenProbe.spacing * screenProbe.spacing));
-                covariance.xz       = max(covariance.xz, vec2(0));
-                float spread        = length(vec2(covariance.x - covariance.z, 2.0 * covariance.y));
-                vec2  eigen         = max(.5 * (covariance.x + covariance.z + vec2(spread, -spread)), vec2(0));
-                vec2  inverse       = eigen / (eigen * eigen + pixelVariance * pixelVariance);
-                mat2  inverseCovariance =
-                    mat2(inverse.y)
-                    + ((inverse.x - inverse.y) / max(spread, 1e-12)) * (mat2(covariance.xy, covariance.yz) - mat2(eigen.y));
-                vec2  slope     = inverseCovariance * center;
-                vec2  furthest  = mix(unpackHalf2x16(lowerUpper.x), unpackHalf2x16(lowerUpper.y), greaterThanEqual(slope, vec2(0)));
-                slope          /= max(1.0, dot(slope, furthest - center));
-                vec2  mean      = vec2(HybridLuminance(sky), HybridLuminance(bounce));
-                vec2  spatialVariance = max(lumaSecond * invTotal - mean * mean, vec2(0));
-                vec2  skyCov    = vec2(HybridLuminance(skyMoment[0]), HybridLuminance(skyMoment[1])) * invTotal - mean.x * center;
-                vec2  bounceCov =
-                    vec2(HybridLuminance(bounceMoment[0]), HybridLuminance(bounceMoment[1])) * invTotal - mean.y * center;
-                vec2  explained  = vec2(dot(skyCov, inverseCovariance * skyCov), dot(bounceCov, inverseCovariance * bounceCov));
-                vec2  confidence = clamp((explained - measuredNoise) / max(spatialVariance, vec2(1e-20)), vec2(0), vec2(1));
-                float shift      = dot(center, slope);
-                sky              = max(sky + confidence.x * (sky * shift - (skyMoment * slope) * invTotal), vec3(0));
-                bounce           = max(bounce + confidence.y * (bounce * shift - (bounceMoment * slope) * invTotal), vec3(0));
+                if (!kFastProbeGather)
+                {
+                    vec2  center        = first * invTotal;
+                    vec3  covariance    = second * invTotal - vec3(center.x * center.x, center.x * center.y, center.y * center.y);
+                    float pixelVariance = 1.0 / (12.0 * float(screenProbe.spacing * screenProbe.spacing));
+                    covariance.xz       = max(covariance.xz, vec2(0));
+                    float spread        = length(vec2(covariance.x - covariance.z, 2.0 * covariance.y));
+                    vec2  eigen         = max(.5 * (covariance.x + covariance.z + vec2(spread, -spread)), vec2(0));
+                    vec2  inverse       = eigen / (eigen * eigen + pixelVariance * pixelVariance);
+                    mat2  inverseCovariance =
+                        mat2(inverse.y)
+                        + ((inverse.x - inverse.y) / max(spread, 1e-12)) * (mat2(covariance.xy, covariance.yz) - mat2(eigen.y));
+                    vec2  slope     = inverseCovariance * center;
+                    vec2  furthest  = mix(unpackHalf2x16(lowerUpper.x), unpackHalf2x16(lowerUpper.y), greaterThanEqual(slope, vec2(0)));
+                    slope          /= max(1.0, dot(slope, furthest - center));
+                    vec2  mean      = vec2(HybridLuminance(sky), HybridLuminance(bounce));
+                    vec2  spatialVariance = max(lumaSecond * invTotal - mean * mean, vec2(0));
+                    vec2  skyCov    = vec2(HybridLuminance(skyMoment[0]), HybridLuminance(skyMoment[1])) * invTotal - mean.x * center;
+                    vec2  bounceCov =
+                        vec2(HybridLuminance(bounceMoment[0]), HybridLuminance(bounceMoment[1])) * invTotal - mean.y * center;
+                    vec2  explained  = vec2(dot(skyCov, inverseCovariance * skyCov), dot(bounceCov, inverseCovariance * bounceCov));
+                    vec2  confidence = clamp((explained - measuredNoise) / max(spatialVariance, vec2(1e-20)), vec2(0), vec2(1));
+                    float shift      = dot(center, slope);
+                    sky              = max(sky + confidence.x * (sky * shift - (skyMoment * slope) * invTotal), vec3(0));
+                    bounce           = max(bounce + confidence.y * (bounce * shift - (bounceMoment * slope) * invTotal), vec3(0));
+                }
             }
             else if (fallbackTap != 0xffffffffu)
             {
                 vec3  fbNorm       = DecodeGBufferNormal(unpackUnorm2x16(gatherOctNorm[fallbackTap]));
                 float normalOffset = dot(fbNorm, baseNormal) - 1.0;
-                uint  baseAddr     = ProbeFootprintIndex(fallbackTap) * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
+                uint  baseAddr     = fallbackTap * ZEN_SCREEN_PROBE_FILTER_COEFFICIENTS;
                 float extra0;
                 sky                = EvaluateFilteredSignal(baseAddr, normalOffset, baseNormal, extra0);
                 vec2  noiseStd     = unpackHalf2x16(floatBitsToUint(extra0));

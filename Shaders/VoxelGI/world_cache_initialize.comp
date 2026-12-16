@@ -11,7 +11,7 @@ layout(std430, set = 1, binding = 72) writeonly buffer GICacheAccumulation
 };
 layout(std430, set = 1, binding = 73) writeonly buffer GICacheResolved
 {
-    uvec4 resolved[];
+    uvec2 resolved[];
 };
 layout(std430, set = 1, binding = 76) writeonly buffer WorldCacheCells
 {
@@ -30,11 +30,11 @@ void main()
     {
         keys[i] = uvec2(0);
     }
-    // The accumulation and resolved buffers have one vec4 each per directional record.
+    // Each directional record has one accumulation and one packed result.
     for (uint i = slot; i < accumulation.length(); i += stride)
     {
         accumulation[i] = uvec4(0);
-        resolved[i]     = uvec4(0);
+        resolved[i]     = uvec2(0);
     }
     for (uint i = slot; i < cellWords.length(); i += stride)
     {
