@@ -5,11 +5,18 @@
 #include <algorithm>
 #include <bit>
 #include <optional>
+#include "ZenRHI/RHIDeviceDesc.h"
+#include <chrono>
 
 namespace zen::rc
 {
 namespace
 {
+int64_t TraceTime()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 using SortedConstants = SmallVector<RHIShaderCreateInfo::Specialization, 8>;
 
 SortedConstants SortConstants(const HashMap<uint32_t, RHIShaderSpecializationValue>& constants)
@@ -87,6 +94,7 @@ PipelineCache::PipelineCache(DynamicRHI& rhi, std::function<void(RHIPipeline*)> 
         m_deferDestroy(entry.pipeline);
     })
 {
+    m_trace = rhi.GetDeviceDesc().PipelineTracing();
     ZEN_VERIFY_MSG(m_deferDestroy, "The context must retire evicted pipelines");
 }
 
@@ -252,7 +260,10 @@ RHIPipeline* PipelineCache::GetOrCreate(RHIShader* shader, bool timed, Request r
         ScopedMetricsTimer      lookupTimer(timed, m_pipelineMetrics.lookupCPUUs);
         ResidentCache::iterator it = m_pipelineCache.find(key);
         lookupTimer.Stop();
-        if (it != m_pipelineCache.end())
+        const bool    hit    = it != m_pipelineCache.end();
+        const char*   source = hit ? "live_hit" : "demand";
+        const int64_t start  = m_trace && !hit ? TraceTime() : 0;
+        if (hit)
         {
             ++m_pipelineMetrics.hits;
         }
@@ -267,6 +278,7 @@ RHIPipeline* PipelineCache::GetOrCreate(RHIShader* shader, bool timed, Request r
                 const auto pending = m_pending.find(key);
                 if (pending != m_pending.end())
                 {
+                    source = "pending_join";
                     ScopedMetricsTimer          joinTimer(timed, m_pipelineMetrics.creationCPUUs);
                     RHIResourcePtr<RHIPipeline> ready;
                     const RHIWaitResult         joined = Resolve(pending, ready, true);
@@ -300,6 +312,17 @@ RHIPipeline* PipelineCache::GetOrCreate(RHIShader* shader, bool timed, Request r
         if (it != m_pipelineCache.end())
         {
             result = it->second.pipeline;
+            if (request == Request::eLive)
+            {
+                if (m_trace && !it->second.used)
+                {
+                    const int64_t now = TraceTime();
+                    ZEN_LOG_INFO("Pipeline first_use key={} program={} type={} source={} wait_us={} us={}",
+                                 TraceKey(it->first, *shader), shader->GetName(), it->first.words[0], source,
+                                 hit ? 0 : now - start, now);
+                }
+                it->second.used = true;
+            }
             CollectOnce(it, *shader);
         }
     }
@@ -325,7 +348,13 @@ void PipelineCache::CollectOnce(ResidentCache::iterator it, const RHIShader& sha
 #if defined(ZENRENDER_ENABLE_ASYNC_PIPELINES)
 RHIWaitResult PipelineCache::Resolve(PendingCache::iterator pending, RHIResourcePtr<RHIPipeline>& output, bool wait)
 {
-    const RHIWaitResult result = pending->second.Take(output, wait);
+    RHIPipelineTiming   timing;
+    const RHIWaitResult result = pending->second.Take(output, wait, &timing);
+    if (m_trace && result.outcome != RHIWaitOutcome::eIncomplete)
+    {
+        ZEN_LOG_INFO("Pipeline terminal live_key={} queue_us={} creation_us={} error={} us={}", pending->first.hash,
+                     timing.queueUs, timing.creationUs, int(result.error.code), TraceTime());
+    }
     if (result.outcome != RHIWaitOutcome::eIncomplete)
     {
         m_pending.erase(pending);
@@ -342,7 +371,7 @@ PipelinePreparationResult PipelineCache::PollPreparation(PendingCache::iterator 
     const RHIWaitResult         ready = Resolve(pending, output, false);
     if (ready)
     {
-        CollectOnce(Publish(std::move(key), output.Detach()), shader);
+        Publish(std::move(key), output.Detach());
         result.status = PipelinePreparationStatus::eReady;
     }
     else if (ready.outcome == RHIWaitOutcome::eIncomplete)
@@ -369,7 +398,10 @@ template <class Queue> PipelinePreparationResult PipelineCache::Prepare(Pipeline
     {
         ++m_pipelineMetrics.requests;
         ++m_pipelineMetrics.hits;
-        CollectOnce(resident, shader);
+        if (m_trace)
+        {
+            ZEN_LOG_INFO("Pipeline live_hit live_key={} program={}", key.hash, shader.GetName());
+        }
         result.status = PipelinePreparationStatus::eReady;
     }
     else
@@ -379,6 +411,11 @@ template <class Queue> PipelinePreparationResult PipelineCache::Prepare(Pipeline
         {
             RHIPipelineTicket           ticket;
             const RHIJobAdmissionResult admission = queue(ticket);
+            if (m_trace)
+            {
+                ZEN_LOG_INFO("Pipeline admission key={} live_key={} program={} type={} outcome={} us={}", TraceKey(key, shader),
+                             key.hash, shader.GetName(), key.words[0], int(admission.admission), TraceTime());
+            }
             if (admission)
             {
                 ++m_pipelineMetrics.requests;

@@ -105,6 +105,7 @@ private:
     {
         RHIPipeline* pipeline;
         bool         collected{false};
+        bool         used{};
     };
 
     struct PipelineFailure
@@ -123,9 +124,10 @@ private:
                                        const RHIRenderingLayout&                            layout,
                                        std::span<const RHIShaderCreateInfo::Specialization> sorted);
     template <typename MakeKey, typename Create>
-    RHIPipeline* GetOrCreate(RHIShader* shader, bool timed, Request request, MakeKey makeKey, Create create);
-    void         RecordPipelineFailure(const PipelineKey& key);
-    void         Collect(const PipelineKey& key, const RHIShader& shader);
+    RHIPipeline*    GetOrCreate(RHIShader* shader, bool timed, Request request, MakeKey makeKey, Create create);
+    void            RecordPipelineFailure(const PipelineKey& key);
+    static uint64_t TraceKey(const PipelineKey& key, const RHIShader& shader);
+    void            Collect(const PipelineKey& key, const RHIShader& shader);
 
     static constexpr size_t   kPipelineCacheCapacity  = 256;
     static constexpr size_t   kFailedPipelineCapacity = 64;
@@ -155,6 +157,7 @@ private:
     PendingCache m_pending{32};
 #endif
 
+    bool                             m_trace{};
     bool                             m_collecting{false};
     uint64_t                         m_configuration{0};
     HeapVector<HeapVector<uint32_t>> m_descriptions;

@@ -446,6 +446,16 @@ void Warm(PipelineCache&        cache,
 }
 } // namespace
 
+uint64_t PipelineCache::TraceKey(const PipelineKey& key, const RHIShader& shader)
+{
+    Digest digest{ShaderDigest(shader).value_or(0)};
+    for (uint32_t word : key.words)
+    {
+        digest.AddNumber(word);
+    }
+    return digest.value;
+}
+
 void PipelineCache::SetPipelineWarmupCollection(bool enabled, uint64_t configuration)
 {
     m_collecting = enabled;
